@@ -1,0 +1,971 @@
+using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
+using System.Windows.Threading;
+using NetShield.Models;
+using NetShield.Services;
+
+namespace NetShield;
+
+public partial class MainWindow : Window
+{
+    private const int MaxLogEntries = 500;
+
+    private readonly IFirewallPolicyManager _policyManager = new FirewallPolicyManager();
+    private readonly AmneziaApiService _api = new();
+    private readonly AmneziaConfigService _configs = new();
+    private readonly AmneziaTunnelService _tunnel = new();
+    private readonly AmneziaInstallerService _installer = new();
+    private readonly ConnectivityService _connectivityService = new();
+    private readonly CountryConfigService _countries = new();
+
+    private readonly List<LogEntry> _log = [];
+    private ShieldMode _currentMode = ShieldMode.Disabled;
+    private GeneratedConfig? _config;
+    private bool _auditHealthy = true;
+    private string _auditIssue = string.Empty;
+    private bool _busy;
+    private bool _killSwitch;
+    private List<CountryConfig> _countryConfigs = [];
+    private CountryConfig? _selectedCountry;
+    private bool _countryPopulating;
+    private string _activeSourceTitle = string.Empty;
+
+    /// <summary>Set by App to wire tray icon events.</summary>
+    public TrayIconService? TrayService { get; set; }
+
+    public MainWindow()
+    {
+        InitializeComponent();
+        Loaded += async (_, _) => await InitializeAsync();
+
+        // Hide to tray instead of closing.
+        Closing += OnWindowClosing;
+    }
+
+    private void OnWindowClosing(object? sender, System.ComponentModel.CancelEventArgs e)
+    {
+        if (TrayService is null) return;
+
+        e.Cancel = true;
+        Hide();
+        TrayService.ShowNotification("NetShield свёрнут в трей", "Дважды кликните по иконке, чтобы открыть окно.");
+    }
+
+    private async Task InitializeAsync()
+    {
+        _killSwitch = KillSwitchStore.Load();
+        KillSwitchToggle.IsChecked = _killSwitch;
+        LoadCountries();
+
+        SetBusy(true, "Проверяем правила файрвола…");
+        try
+        {
+            try
+            {
+                var audit = await _policyManager.AuditAndRepairAsync(CancellationToken.None);
+                var persisted = _policyManager.LoadPersistedSnapshot();
+                _currentMode = persisted?.Mode ?? ShieldMode.Disabled;
+                _auditHealthy = audit.IsHealthy;
+                _auditIssue = audit.Issues.Count > 0 ? string.Join("; ", audit.Issues) : string.Empty;
+                AppendLog(
+                    audit.IsHealthy
+                        ? "Аудит файрвола: правила соответствуют сохранённой политике."
+                        : $"Аудит файрвола: правила восстановлены. {_auditIssue}",
+                    audit.IsHealthy ? LogLevel.Success : LogLevel.Warning);
+            }
+            catch (Exception ex)
+            {
+                _auditHealthy = false;
+                _auditIssue = "нужны права администратора";
+                AppendLog($"Аудит файрвола пропущен: {ex.Message}", LogLevel.Error);
+            }
+
+            // Restore the connected state only when the tunnel service is really running.
+            try
+            {
+                if (_currentMode == ShieldMode.Protected)
+                {
+                    bool running = false;
+                    try { running = await _tunnel.IsRunningAsync(AmneziaConfigService.TunnelName, CancellationToken.None); }
+                    catch { /* treat as not running */ }
+
+                    if (!running)
+                    {
+                        if (_killSwitch)
+                        {
+                            var locked = await _policyManager.EnableEmergencyLockdownAsync(
+                                "KillSwitch: туннель не запущен", Array.Empty<string>(), CancellationToken.None);
+                            _currentMode = locked.ActiveMode;
+                            AppendLog("Туннель AmneziaWG не запущен — Kill Switch заблокировал интернет. Нажмите «Подключиться».", LogLevel.Warning);
+                        }
+                        else
+                        {
+                            var res = await _policyManager.DisableAtomicAsync(CancellationToken.None);
+                            _currentMode = res.ActiveMode;
+                            AppendLog("Туннель AmneziaWG не запущен — защита файрвола снята. Нажмите «Подключиться».", LogLevel.Warning);
+                        }
+                    }
+                }
+                else if (_currentMode == ShieldMode.EmergencyLockdown)
+                {
+                    if (!_killSwitch)
+                    {
+                        var res = await _policyManager.DisableAtomicAsync(CancellationToken.None);
+                        _currentMode = res.ActiveMode;
+                    }
+                }
+                else if (_currentMode == ShieldMode.Disabled && _killSwitch)
+                {
+                    // Kill Switch is on: block direct traffic until the tunnel is connected.
+                    var locked = await _policyManager.EnableEmergencyLockdownAsync(
+                        "KillSwitch: запуск приложения", Array.Empty<string>(), CancellationToken.None);
+                    _currentMode = locked.ActiveMode;
+                    if (locked.Success)
+                        AppendLog("Kill Switch включён — интернет заблокирован до подключения VPN.", LogLevel.Warning);
+                }
+
+                // Show the selected source config right away; ConnectAsync reuses it when it is still usable.
+                if (_config is null)
+                {
+                    if (_selectedCountry is { } country)
+                    {
+                        _config = await LoadCountryFileAsync(country);
+                        _activeSourceTitle = country.Title;
+                    }
+                    else
+                    {
+                        _config = await LoadWarpConfigAsync();
+                        _activeSourceTitle = _config is null ? string.Empty : "WARP";
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                AppendLog($"Не удалось восстановить состояние защиты: {ex.Message}", LogLevel.Warning);
+            }
+
+            UpdateStatusUi();
+
+            if (TrayService is not null)
+                TrayService.ToggleShieldRequested = ToggleConnectionAsync;
+        }
+        finally
+        {
+            SetBusy(false, "Готово");
+        }
+
+        UpdateDetails();
+        await ValidateConfigAsync(announce: false);
+        await RunConnectivityCheckAsync(announce: false);
+        FooterText.Text = "Готово. Нажмите «Подключиться».";
+    }
+
+    // ------------------------------------------------------------------ connection
+
+    private async void OnConnectClick(object sender, RoutedEventArgs e)
+    {
+        await ToggleConnectionAsync();
+    }
+
+    /// <summary>Toggles the tunnel. Called from both the main button and the tray menu.</summary>
+    private async Task ToggleConnectionAsync()
+    {
+        if (_busy) return;
+
+        if (_currentMode == ShieldMode.Protected)
+            await DisconnectAsync();
+        else
+            await ConnectAsync();
+    }
+
+    private async Task ConnectAsync()
+    {
+        SetBusy(true, "Подготавливаем конфигурацию AmneziaWG…");
+        try
+        {
+            GeneratedConfig? config;
+            string? endpointIp;
+
+            if (_selectedCountry is { } country)
+            {
+                // The user picked a country: use its .conf file from the countries folder.
+                var loaded = await LoadCountryConfigAsync(country);
+                if (loaded is null)
+                {
+                    UpdateDetails();
+                    await ValidateConfigAsync(announce: false);
+                    UpdateStatusUi();
+                    return;
+                }
+
+                (config, endpointIp) = loaded.Value;
+                AppendLog($"Используем конфигурацию страны: {country.Title} ({config.Endpoint})", LogLevel.Success);
+            }
+            else
+            {
+                // Prefer the saved WARP config when it is still valid — no need to hit the generator again.
+                var existing = await TryGetUsableConfigAsync();
+                if (existing is { } usable)
+                {
+                    (config, endpointIp) = usable;
+                    AppendLog($"Используем сохранённую конфигурацию: {config.Endpoint}", LogLevel.Success);
+                }
+                else
+                {
+                    (config, endpointIp) = await FetchAndSaveConfigAsync();
+                }
+            }
+
+            UpdateDetails();
+            await ValidateConfigAsync(announce: false);
+
+            if (config is null || string.IsNullOrWhiteSpace(endpointIp))
+            {
+                UpdateStatusUi();
+                return;
+            }
+
+            if (!await EnsureClientAsync())
+            {
+                UpdateStatusUi();
+                return;
+            }
+
+            string path = AmneziaConfigService.DefaultConfigPath;
+            string[] dnsServers = config.DnsServers
+                .Split([',', ';'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .ToArray();
+
+            var snapshot = new PolicySnapshot(
+                Guid.NewGuid(),
+                DateTimeOffset.UtcNow,
+                ShieldMode.Protected,
+                AmneziaConfigService.TunnelName,
+                [endpointIp],
+                dnsServers,
+                true,
+                string.Empty,
+                VpnPort: config.Port);
+
+            var apply = await _policyManager.ApplyAtomicAsync(snapshot, CancellationToken.None);
+            if (!apply.Success)
+            {
+                AppendLog($"Не удалось применить правила файрвола: {apply.Message}", LogLevel.Error);
+                return;
+            }
+
+            AppendLog(apply.Message, apply.Success ? LogLevel.Success : LogLevel.Error);
+
+            TunnelCommandResult started = await _tunnel.ConnectAsync(path, AmneziaConfigService.TunnelName, CancellationToken.None);
+            if (!started.Success)
+            {
+                AppendLog($"Не удалось запустить туннель: {started.Message}", LogLevel.Error);
+                var rollback = await _policyManager.DisableAtomicAsync(CancellationToken.None);
+                _currentMode = rollback.ActiveMode;
+                UpdateStatusUi();
+                return;
+            }
+
+            _currentMode = ShieldMode.Protected;
+            AppendLog(started.Message, LogLevel.Success);
+            UpdateStatusUi();
+            TrayService?.ShowNotification("NetShield подключён", $"AmneziaWG · {config.Endpoint}");
+            await RunConnectivityCheckAsync(announce: false);
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"Ошибка подключения: {ex.Message}", LogLevel.Error);
+        }
+        finally
+        {
+            SetBusy(false, "Готово");
+        }
+    }
+
+    /// <summary>
+    /// Returns the saved WARP config when it is still usable (keys, address, obfuscation pass validation
+    /// and the endpoint resolves to an IP); otherwise returns null so a new config is generated.
+    /// </summary>
+    private async Task<(GeneratedConfig Config, string EndpointIp)?> TryGetUsableConfigAsync()
+    {
+        GeneratedConfig? config = await LoadWarpConfigAsync();
+        if (config is null) return null;
+
+        IReadOnlyList<CheckItem> items = await _configs.ValidateAsync(config, CancellationToken.None);
+        CheckItem? failed = items.FirstOrDefault(i => i.Status == CheckStatus.Fail);
+        if (failed is not null)
+        {
+            AppendLog($"Сохранённая конфигурация не прошла проверку «{failed.Name}»: {failed.Details} — генерируем новую.", LogLevel.Warning);
+            _config = null;
+            return null;
+        }
+
+        string? endpointIp = await ResolveEndpointIpAsync(config.Host, CancellationToken.None);
+        if (endpointIp is null)
+        {
+            AppendLog($"Endpoint {config.Host} не резолвится — генерируем новую конфигурацию.", LogLevel.Warning);
+            _config = null;
+            return null;
+        }
+
+        if (!IPAddress.TryParse(config.Host, out _))
+        {
+            // Store the resolved IP so the tunnel and firewall do not depend on DNS.
+            config = AmneziaConfigService.RewriteEndpoint(config, endpointIp);
+            AppendLog($"Endpoint заменён на IP {endpointIp}.", LogLevel.Info);
+        }
+
+        // Keep the working copy in sync with the WARP source before the tunnel starts.
+        await _configs.SaveAsync(config, AmneziaConfigService.DefaultConfigPath, CancellationToken.None);
+        _config = config;
+        _activeSourceTitle = "WARP";
+        return (config, endpointIp);
+    }
+
+    /// <summary>Reads the saved WARP config; migrates the legacy working config into the WARP slot once.</summary>
+    private async Task<GeneratedConfig?> LoadWarpConfigAsync()
+    {
+        if (!File.Exists(AmneziaConfigService.WarpConfigPath))
+        {
+            if (File.Exists(AmneziaConfigService.DefaultConfigPath))
+            {
+                try
+                {
+                    string legacy = await File.ReadAllTextAsync(AmneziaConfigService.DefaultConfigPath);
+                    if (AmneziaConfigService.TryParse(legacy, out GeneratedConfig? old, out _) && old is not null)
+                    {
+                        await _configs.SaveAsync(old, AmneziaConfigService.WarpConfigPath, CancellationToken.None);
+                        return old;
+                    }
+                }
+                catch { /* a fresh config will be generated later */ }
+            }
+            return null;
+        }
+
+        try
+        {
+            string text = await File.ReadAllTextAsync(AmneziaConfigService.WarpConfigPath);
+            if (AmneziaConfigService.TryParse(text, out GeneratedConfig? saved, out string error) && saved is not null)
+                return saved;
+            AppendLog($"Сохранённый WARP-конфиг не подходит ({error}) — генерируем новый.", LogLevel.Warning);
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"Не удалось прочитать сохранённый WARP-конфиг: {ex.Message}", LogLevel.Warning);
+        }
+
+        return null;
+    }
+
+    /// <summary>Parses a country .conf without touching the working config (used for preview and connect).</summary>
+    private async Task<GeneratedConfig?> LoadCountryFileAsync(CountryConfig country)
+    {
+        try
+        {
+            if (!File.Exists(country.FilePath))
+            {
+                AppendLog($"Конфиг страны {country.Title} не найден: {country.FilePath}", LogLevel.Error);
+                return null;
+            }
+
+            string text = await File.ReadAllTextAsync(country.FilePath);
+            if (AmneziaConfigService.TryParse(text, out GeneratedConfig? config, out string error) && config is not null)
+                return config;
+
+            AppendLog($"Конфиг страны {country.Title} не подходит: {error}", LogLevel.Error);
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"Не удалось прочитать конфиг страны {country.Title}: {ex.Message}", LogLevel.Error);
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Loads the selected country config, validates it, resolves its endpoint to an IP and saves
+    /// the working copy that the tunnel service uses.
+    /// </summary>
+    private async Task<(GeneratedConfig Config, string EndpointIp)?> LoadCountryConfigAsync(CountryConfig country)
+    {
+        GeneratedConfig? config = await LoadCountryFileAsync(country);
+        if (config is null) return null;
+
+        IReadOnlyList<CheckItem> items = await _configs.ValidateAsync(config, CancellationToken.None);
+        CheckItem? failed = items.FirstOrDefault(i => i.Status == CheckStatus.Fail);
+        if (failed is not null)
+        {
+            AppendLog($"Конфиг страны {country.Title} не прошёл проверку «{failed.Name}»: {failed.Details}", LogLevel.Error);
+            return null;
+        }
+
+        string? endpointIp = await ResolveEndpointIpAsync(config.Host, CancellationToken.None);
+        if (endpointIp is null)
+        {
+            AppendLog($"Endpoint {config.Host} конфига страны {country.Title} не резолвится.", LogLevel.Error);
+            return null;
+        }
+
+        if (!IPAddress.TryParse(config.Host, out _))
+        {
+            config = AmneziaConfigService.RewriteEndpoint(config, endpointIp);
+            AppendLog($"Endpoint заменён на IP {endpointIp}.", LogLevel.Info);
+        }
+
+        await _configs.SaveAsync(config, AmneziaConfigService.DefaultConfigPath, CancellationToken.None);
+        _config = config;
+        _activeSourceTitle = country.Title;
+        return (config, endpointIp);
+    }
+
+    /// <summary>Fetches a fresh config from awgconfig.com, picks a resolvable endpoint and saves it.</summary>
+    private async Task<(GeneratedConfig? Config, string? EndpointIp)> FetchAndSaveConfigAsync()
+    {
+        AppendLog("Запрашиваем готовую конфигурацию AmneziaWG на awgconfig.com…", LogLevel.Info);
+        AmneziaFetchResult fetched = await _api.FetchAsync(AmneziaApiService.DefaultCount, CancellationToken.None);
+        if (!fetched.Success || fetched.Configs.Count == 0)
+        {
+            AppendLog($"Не удалось получить конфигурацию: {fetched.Message}", LogLevel.Error);
+            return (null, null);
+        }
+
+        AppendLog(fetched.Message, LogLevel.Success);
+
+        // Pick the first config whose endpoint resolves to an IP, so the firewall can allow it.
+        GeneratedConfig? chosen = null;
+        string? endpointIp = null;
+        foreach (GeneratedConfig candidate in fetched.Configs)
+        {
+            string? ip = await ResolveEndpointIpAsync(candidate.Host, CancellationToken.None);
+            if (ip is not null)
+            {
+                chosen = candidate;
+                endpointIp = ip;
+                break;
+            }
+        }
+
+        chosen ??= fetched.Configs[0];
+        endpointIp ??= chosen.Host;
+
+        GeneratedConfig config = AmneziaConfigService.RewriteEndpoint(chosen, endpointIp);
+        _config = config;
+        _activeSourceTitle = "WARP";
+
+        await _configs.SaveAsync(config, AmneziaConfigService.WarpConfigPath, CancellationToken.None);
+        await _configs.SaveAsync(config, AmneziaConfigService.DefaultConfigPath, CancellationToken.None);
+        AppendLog($"Конфигурация сохранена: {AmneziaConfigService.DefaultConfigPath}", LogLevel.Info);
+        return (config, endpointIp);
+    }
+
+    /// <summary>Installs AmneziaWG automatically when amneziawg.exe is missing.</summary>
+    private async Task<bool> EnsureClientAsync()
+    {
+        if (_tunnel.IsInstalled) return true;
+
+        SetBusy(true, "Устанавливаем клиент AmneziaWG…");
+        InstallResult result = await _installer.EnsureInstalledAsync(
+            message => AppendLog(message, LogLevel.Info), CancellationToken.None);
+        UpdateDetails();
+
+        if (result.Success)
+        {
+            AppendLog(result.Message, LogLevel.Success);
+            return true;
+        }
+
+        AppendLog($"Не удалось установить AmneziaWG: {result.Message}", LogLevel.Error);
+        AppendLog("Установите AmneziaWG for Windows вручную (https://github.com/amnezia-vpn/amneziawg-windows-client/releases) и повторите.", LogLevel.Warning);
+        return false;
+    }
+
+    private async void OnGenerateConfigClick(object sender, RoutedEventArgs e)
+    {
+        if (_busy) return;
+        if (_currentMode == ShieldMode.Protected)
+        {
+            AppendLog("Сначала отключитесь: новая конфигурация заменит текущую.", LogLevel.Warning);
+            return;
+        }
+
+        SetBusy(true, "Генерируем конфигурацию AmneziaWG…");
+        string footer = "Готово";
+        try
+        {
+            (GeneratedConfig? config, _) = await FetchAndSaveConfigAsync();
+            if (config is not null) SelectAutoWarp();
+            UpdateDetails();
+            await ValidateConfigAsync(announce: false);
+
+            if (config is null)
+            {
+                footer = "Не удалось получить конфигурацию — смотрите журнал.";
+                return;
+            }
+
+            if (!await EnsureClientAsync())
+            {
+                footer = "Конфигурация готова, но клиент AmneziaWG установить не удалось.";
+                return;
+            }
+
+            footer = "Конфигурация готова. Нажмите «Подключиться».";
+            AppendLog($"Конфигурация готова: {config.Endpoint}. Нажмите «Подключиться».", LogLevel.Success);
+            UpdateStatusUi();
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"Ошибка генерации конфигурации: {ex.Message}", LogLevel.Error);
+            footer = "Ошибка генерации — смотрите журнал.";
+        }
+        finally
+        {
+            SetBusy(false, footer);
+        }
+    }
+
+    private async Task DisconnectAsync(bool runChecks = true)
+    {
+        SetBusy(true, "Отключаемся…");
+        try
+        {
+            TunnelCommandResult stopped = await _tunnel.DisconnectAsync(AmneziaConfigService.TunnelName, CancellationToken.None);
+            AppendLog(stopped.Message, stopped.Success ? LogLevel.Success : LogLevel.Warning);
+
+            if (_killSwitch)
+            {
+                // Kill Switch: keep blocking all outside traffic once the tunnel is gone.
+                var locked = await _policyManager.EnableEmergencyLockdownAsync(
+                    "KillSwitch: VPN отключён", Array.Empty<string>(), CancellationToken.None);
+                _currentMode = locked.ActiveMode;
+                AppendLog(locked.Success ? "Kill Switch активен — интернет заблокирован до подключения VPN." : locked.Message,
+                    locked.Success ? LogLevel.Warning : LogLevel.Error);
+            }
+            else
+            {
+                var res = await _policyManager.DisableAtomicAsync(CancellationToken.None);
+                _currentMode = res.ActiveMode;
+                AppendLog(res.Message, res.Success ? LogLevel.Success : LogLevel.Error);
+            }
+
+            UpdateStatusUi();
+            if (runChecks) await RunConnectivityCheckAsync(announce: false);
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"Ошибка отключения: {ex.Message}", LogLevel.Error);
+        }
+        finally
+        {
+            SetBusy(false, "Готово");
+        }
+    }
+
+    // ------------------------------------------------------------------ countries
+
+    private void LoadCountries()
+    {
+        _countryConfigs = _countries.Scan().ToList();
+        string? saved = _countries.LoadSelected();
+
+        _countryPopulating = true;
+        CountryComboBox.Items.Clear();
+        CountryComboBox.Items.Add(new CountryOption(null, "Авто (WARP)"));
+        foreach (CountryConfig config in _countryConfigs)
+            CountryComboBox.Items.Add(new CountryOption(config.FileName, config.Title));
+
+        _selectedCountry = _countryConfigs.FirstOrDefault(c =>
+            string.Equals(c.FileName, saved, StringComparison.OrdinalIgnoreCase));
+        CountryComboBox.SelectedItem = FindCountryOption(_selectedCountry);
+        if (CountryComboBox.SelectedItem is null)
+        {
+            CountryComboBox.SelectedIndex = 0;
+            if (saved is not null) _countries.SaveSelected(null);
+        }
+        _countryPopulating = false;
+
+        UpdateCountryHint();
+    }
+
+    private CountryOption? FindCountryOption(CountryConfig? country) =>
+        CountryComboBox.Items.Cast<CountryOption>().FirstOrDefault(o =>
+            string.Equals(o.FileName, country?.FileName, StringComparison.OrdinalIgnoreCase));
+
+    private void SelectAutoWarp()
+    {
+        _selectedCountry = null;
+        _countries.SaveSelected(null);
+        _countryPopulating = true;
+        CountryComboBox.SelectedItem = FindCountryOption(null);
+        _countryPopulating = false;
+        UpdateCountryHint();
+    }
+
+    private void UpdateCountryHint()
+    {
+        if (_countryConfigs.Count == 0)
+        {
+            CountryHint.Text = "Конфигов стран пока нет — нажмите «Открыть папку» и положите туда .conf файлы AmneziaWG";
+            return;
+        }
+
+        CountryHint.Text = _selectedCountry is { } country
+            ? $"Выход через {country.Title} · файл {country.FileName}"
+            : $"Найдено конфигов стран: {_countryConfigs.Count} · выберите страну или оставьте WARP";
+    }
+
+    private async void OnCountryChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_countryPopulating || !IsLoaded) return;
+
+        CountryOption? option = CountryComboBox.SelectedItem as CountryOption;
+        CountryConfig? selected = option?.FileName is null
+            ? null
+            : _countryConfigs.FirstOrDefault(c =>
+                string.Equals(c.FileName, option.FileName, StringComparison.OrdinalIgnoreCase));
+
+        if (selected is null && option?.FileName is not null)
+        {
+            // The file disappeared from the countries folder — fall back to WARP.
+            AppendLog($"Конфиг страны {option.Title} больше не найден — выбран «Авто (WARP)».", LogLevel.Warning);
+            SelectAutoWarp();
+            return;
+        }
+
+        if (ReferenceEquals(selected, _selectedCountry)) return;
+
+        if (_busy)
+        {
+            // Rules are being changed right now — revert the visual selection.
+            _countryPopulating = true;
+            CountryComboBox.SelectedItem = FindCountryOption(_selectedCountry);
+            _countryPopulating = false;
+            return;
+        }
+
+        _selectedCountry = selected;
+        _countries.SaveSelected(selected?.FileName);
+        UpdateCountryHint();
+
+        AppendLog(selected is null
+            ? "Источник выхода: Авто (WARP)."
+            : $"Источник выхода: {selected.Title} ({selected.FileName}).", LogLevel.Info);
+
+        if (_currentMode == ShieldMode.Protected)
+        {
+            // Reconnect through the newly selected source.
+            await DisconnectAsync(runChecks: false);
+            await ConnectAsync();
+            return;
+        }
+
+        // Preview the selected config without connecting.
+        if (selected is not null)
+        {
+            var loaded = await LoadCountryConfigAsync(selected);
+            if (loaded is null) _config = null;
+        }
+        else
+        {
+            _config = await LoadWarpConfigAsync();
+            _activeSourceTitle = _config is null ? string.Empty : "WARP";
+        }
+
+        UpdateDetails();
+        await ValidateConfigAsync(announce: false);
+    }
+
+    private void OnOpenCountriesFolderClick(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            _countries.EnsureDirectory();
+            Process.Start(new ProcessStartInfo("explorer.exe", $"\"{CountryConfigService.CountriesDirectory}\"")
+            {
+                UseShellExecute = true
+            });
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"Не удалось открыть папку конфигов стран: {ex.Message}", LogLevel.Warning);
+        }
+    }
+
+    // ------------------------------------------------------------------ kill switch
+
+    private async void OnKillSwitchToggled(object sender, RoutedEventArgs e)
+    {
+        if (_busy)
+        {
+            // Rules are being changed right now — revert the visual state.
+            KillSwitchToggle.IsChecked = _killSwitch;
+            return;
+        }
+
+        bool enabled = KillSwitchToggle.IsChecked == true;
+        if (enabled == _killSwitch) return;
+
+        _killSwitch = enabled;
+        KillSwitchStore.Save(enabled);
+        AppendLog(enabled ? "Kill Switch включён." : "Kill Switch выключен.", LogLevel.Info);
+
+        if (enabled && _currentMode == ShieldMode.Disabled)
+        {
+            SetBusy(true, "Включаем Kill Switch…");
+            try
+            {
+                var locked = await _policyManager.EnableEmergencyLockdownAsync(
+                    "KillSwitch", Array.Empty<string>(), CancellationToken.None);
+                _currentMode = locked.ActiveMode;
+                AppendLog(locked.Success ? "Kill Switch активен — интернет заблокирован до подключения VPN." : locked.Message,
+                    locked.Success ? LogLevel.Warning : LogLevel.Error);
+                UpdateStatusUi();
+                await RunConnectivityCheckAsync(announce: false);
+            }
+            finally
+            {
+                SetBusy(false, "Готово");
+            }
+        }
+        else if (!enabled && _currentMode == ShieldMode.EmergencyLockdown)
+        {
+            SetBusy(true, "Выключаем Kill Switch…");
+            try
+            {
+                var res = await _policyManager.DisableAtomicAsync(CancellationToken.None);
+                _currentMode = res.ActiveMode;
+                AppendLog(res.Success ? "Kill Switch выключен — блокировка снята." : $"Не удалось снять блокировку: {res.Message}",
+                    res.Success ? LogLevel.Success : LogLevel.Error);
+                UpdateStatusUi();
+                await RunConnectivityCheckAsync(announce: false);
+            }
+            finally
+            {
+                SetBusy(false, "Готово");
+            }
+        }
+        else
+        {
+            UpdateStatusUi();
+        }
+    }
+
+    /// <summary>Resolves a host to an IPv4 address (or returns it as is when it is already an IP).</summary>
+    private static async Task<string?> ResolveEndpointIpAsync(string host, CancellationToken ct)
+    {
+        if (IPAddress.TryParse(host, out IPAddress? parsed))
+            return parsed.AddressFamily == AddressFamily.InterNetwork ? parsed.ToString() : null;
+
+        try
+        {
+            IPAddress[] addresses = await Dns.GetHostAddressesAsync(host, ct);
+            IPAddress? v4 = addresses.FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork);
+            return v4?.ToString();
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    // ------------------------------------------------------------------ state + checks
+
+    private void UpdateStatusUi()
+    {
+        switch (_currentMode)
+        {
+            case ShieldMode.Protected:
+                StatusTitleText.Text = "Подключено";
+                StatusSubtitleText.Text = "Туннель AmneziaWG активен, трафик разрешён только к серверу и DNS";
+                ConnectButton.Content = "Отключиться";
+                ShieldDot.Fill = Res<SolidColorBrush>("SuccessBrush");
+                break;
+            case ShieldMode.EmergencyLockdown:
+                if (_killSwitch)
+                {
+                    StatusTitleText.Text = "Kill Switch активен";
+                    StatusSubtitleText.Text = "Интернет заблокирован, пока VPN не подключён — нажмите «Подключиться»";
+                }
+                else
+                {
+                    StatusTitleText.Text = "Аварийная блокировка";
+                    StatusSubtitleText.Text = "Весь внешний трафик остановлен";
+                }
+                ConnectButton.Content = "Подключиться";
+                ShieldDot.Fill = Res<SolidColorBrush>("DangerBrush");
+                break;
+            default:
+                StatusTitleText.Text = "Не подключено";
+                StatusSubtitleText.Text = "Нажмите «Подключиться» — конфигурация AmneziaWG создастся автоматически";
+                ConnectButton.Content = "Подключиться";
+                ShieldDot.Fill = Res<SolidColorBrush>("TextFaintBrush");
+                break;
+        }
+
+        GenerateConfigButton.IsEnabled = !_busy && _currentMode != ShieldMode.Protected;
+        TrayService?.UpdateState(_currentMode, _killSwitch);
+    }
+
+    private void UpdateDetails()
+    {
+        ClientStatusText.Text = _tunnel.IsInstalled
+            ? $"найден: {_tunnel.ExecutablePath}"
+            : "не найден — установится автоматически";
+
+        if (_config is null)
+        {
+            EndpointText.Text = "—";
+            ObfuscationText.Text = "—";
+            DnsText.Text = "—";
+            MtuText.Text = "—";
+            ConfigSummaryText.Text = "ещё не получена";
+            ConfigTextBox.Text = string.Empty;
+            TunnelStatusText.Text = _currentMode == ShieldMode.Protected ? "запущена" : "—";
+            return;
+        }
+
+        EndpointText.Text = _config.Endpoint;
+        ObfuscationText.Text = _config.Obfuscation?.Summary ?? "—";
+        DnsText.Text = $"{_config.ClientAddress} · {_config.DnsServers}";
+        MtuText.Text = $"MTU {_config.Mtu} · {_config.ClientKeySummary}";
+        ConfigSummaryText.Text = _activeSourceTitle.Length > 0
+            ? $"{_config.ProtocolLabel} · {_activeSourceTitle} · {_config.GeneratedAtLocal}"
+            : $"{_config.ProtocolLabel} · {_config.GeneratedAtLocal}";
+        ConfigTextBox.Text = _config.RawText;
+        TunnelStatusText.Text = _currentMode == ShieldMode.Protected ? "запущена" : "остановлена";
+    }
+
+    private async Task ValidateConfigAsync(bool announce)
+    {
+        try
+        {
+            IReadOnlyList<CheckItem> items = await _configs.ValidateAsync(_config, CancellationToken.None);
+            ConfigCheckList.ItemsSource = items;
+            ConfigCheckSummary.Text = CheckItemSummary.Build(items);
+
+            if (announce)
+            {
+                var problems = items.Where(i => i.Status is CheckStatus.Warning or CheckStatus.Fail).ToList();
+                if (problems.Count == 0)
+                    AppendLog("Проверка конфигурации: все проверки пройдены.", LogLevel.Success);
+                else
+                    foreach (CheckItem item in problems)
+                        AppendLog($"Проверка конфигурации · {item.Name}: {item.Details}",
+                            item.Status == CheckStatus.Fail ? LogLevel.Error : LogLevel.Warning);
+            }
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"Проверка конфигурации не удалась: {ex.Message}", LogLevel.Error);
+        }
+    }
+
+    private async void OnRecheckClick(object sender, RoutedEventArgs e)
+    {
+        if (_busy) return;
+        SetBusy(true, "Проверяем…");
+        try
+        {
+            // Pick up .conf files added to the countries folder since the last scan.
+            LoadCountries();
+            UpdateDetails();
+            await ValidateConfigAsync(announce: true);
+            await RunConnectivityCheckAsync(announce: true);
+        }
+        finally
+        {
+            SetBusy(false, "Готово");
+        }
+    }
+
+    private async Task RunConnectivityCheckAsync(bool announce)
+    {
+        bool owned = !_busy;
+        if (owned) SetBusy(true, "Проверяем подключение к интернету…");
+
+        try
+        {
+            var report = await _connectivityService.CheckAsync(_currentMode, CancellationToken.None);
+            ConnectivityList.ItemsSource = report.Items;
+            ConnectivitySummary.Text = $"{CheckItemSummary.Build(report.Items)} · {report.CheckedAtLocal}";
+
+            var failures = report.Items.Where(i => i.Status == CheckStatus.Fail).ToList();
+            if (announce)
+            {
+                AppendLog(
+                    $"Проверка интернета завершена: {CheckItemSummary.Build(report.Items)}.",
+                    report.HasFailures ? LogLevel.Warning : LogLevel.Success);
+            }
+
+            foreach (var item in failures)
+                AppendLog($"Проверка интернета · {item.Name}: {item.Details}", LogLevel.Warning);
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"Проверка интернета не удалась: {ex.Message}", LogLevel.Error);
+        }
+        finally
+        {
+            if (owned) SetBusy(false, "Готово");
+        }
+    }
+
+    // ------------------------------------------------------------------ log + helpers
+
+    private void AppendLog(string message, LogLevel level = LogLevel.Info)
+    {
+        _log.Add(new LogEntry(DateTimeOffset.UtcNow, level, message));
+        if (_log.Count > MaxLogEntries)
+            _log.RemoveRange(0, _log.Count - MaxLogEntries);
+
+        RenderLog();
+    }
+
+    private void RenderLog()
+    {
+        IEnumerable<LogEntry> view = _log;
+        switch (LogFilterComboBox.SelectedIndex)
+        {
+            case 1:
+                view = view.Where(l => l.Level is LogLevel.Warning or LogLevel.Error);
+                break;
+            case 2:
+                view = view.Where(l => l.Level == LogLevel.Error);
+                break;
+        }
+
+        LogList.ItemsSource = view.ToList();
+        Dispatcher.BeginInvoke(new Action(() => LogScroller.ScrollToEnd()), DispatcherPriority.Background);
+    }
+
+    private void OnLogFilterChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (IsLoaded) RenderLog();
+    }
+
+    private void OnClearLogClick(object sender, RoutedEventArgs e)
+    {
+        _log.Clear();
+        RenderLog();
+    }
+
+    private void SetBusy(bool busy, string? status = null)
+    {
+        _busy = busy;
+        BusyBar.Visibility = busy ? Visibility.Visible : Visibility.Collapsed;
+        FooterText.Text = status ?? (busy ? "Выполняется…" : "Готово");
+
+        UIElement[] controls = [ConnectButton, RecheckButton, KillSwitchToggle, CountryComboBox, OpenCountriesFolderButton];
+        foreach (UIElement control in controls)
+            control.IsEnabled = !busy;
+
+        GenerateConfigButton.IsEnabled = !busy && _currentMode != ShieldMode.Protected;
+    }
+
+    private static T Res<T>(string key) where T : class => (T)System.Windows.Application.Current.Resources[key];
+}

@@ -1,0 +1,13 @@
+{
+  "version": 2,
+  "dgSpecHash": "IEgVCc08jL0=",
+  "success": true,
+  "projectFilePath": "D:\\Download\\NetShield-0.7-source\\src\\NetShield.Watchdog\\NetShield.Watchdog.csproj",
+  "expectedPackageFiles": [
+    "C:\\Users\\darks\\.nuget\\packages\\microsoft.netcore.app.ref\\10.0.15\\microsoft.netcore.app.ref.10.0.15.nupkg.sha512",
+    "C:\\Users\\darks\\.nuget\\packages\\microsoft.windowsdesktop.app.ref\\10.0.15\\microsoft.windowsdesktop.app.ref.10.0.15.nupkg.sha512",
+    "C:\\Users\\darks\\.nuget\\packages\\microsoft.aspnetcore.app.ref\\10.0.15\\microsoft.aspnetcore.app.ref.10.0.15.nupkg.sha512",
+    "C:\\Users\\darks\\.nuget\\packages\\microsoft.netcore.app.host.win-x64\\10.0.15\\microsoft.netcore.app.host.win-x64.10.0.15.nupkg.sha512"
+  ],
+  "logs": []
+}

@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="src/NetShield.App/NetShield.App.csproj" />
+  <Project Path="src/NetShield.Watchdog/NetShield.Watchdog.csproj" />
+</Solution>

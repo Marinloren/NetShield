@@ -1,0 +1,15 @@
+D:\Download\NetShield-0.7-source\src\NetShield.Watchdog\obj\Release\net10.0-windows\NetShield.Watchdog.GeneratedMSBuildEditorConfig.editorconfig
+D:\Download\NetShield-0.7-source\src\NetShield.Watchdog\obj\Release\net10.0-windows\NetShield.Watchdog.AssemblyInfoInputs.cache
+D:\Download\NetShield-0.7-source\src\NetShield.Watchdog\obj\Release\net10.0-windows\NetShield.Watchdog.AssemblyInfo.cs
+D:\Download\NetShield-0.7-source\src\NetShield.Watchdog\obj\Release\net10.0-windows\NetShield.Watchdog.csproj.CoreCompileInputs.cache
+D:\Download\NetShield-0.7-source\src\NetShield.Watchdog\bin\Release\net10.0-windows\NetShield.Watchdog.exe
+D:\Download\NetShield-0.7-source\src\NetShield.Watchdog\bin\Release\net10.0-windows\NetShield.Watchdog.deps.json
+D:\Download\NetShield-0.7-source\src\NetShield.Watchdog\bin\Release\net10.0-windows\NetShield.Watchdog.runtimeconfig.json
+D:\Download\NetShield-0.7-source\src\NetShield.Watchdog\bin\Release\net10.0-windows\NetShield.Watchdog.dll
+D:\Download\NetShield-0.7-source\src\NetShield.Watchdog\bin\Release\net10.0-windows\NetShield.Watchdog.pdb
+D:\Download\NetShield-0.7-source\src\NetShield.Watchdog\obj\Release\net10.0-windows\NetShield.Watchdog.dll
+D:\Download\NetShield-0.7-source\src\NetShield.Watchdog\obj\Release\net10.0-windows\refint\NetShield.Watchdog.dll
+D:\Download\NetShield-0.7-source\src\NetShield.Watchdog\obj\Release\net10.0-windows\NetShield.Watchdog.pdb
+D:\Download\NetShield-0.7-source\src\NetShield.Watchdog\obj\Release\net10.0-windows\NetShield.Watchdog.genruntimeconfig.cache
+D:\Download\NetShield-0.7-source\src\NetShield.Watchdog\obj\Release\net10.0-windows\ref\NetShield.Watchdog.dll
+D:\Download\NetShield-0.7-source\src\NetShield.Watchdog\obj\Release\net10.0-windows\NetShiel.365548E7.Up2Date
