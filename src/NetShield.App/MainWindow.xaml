@@ -87,10 +87,16 @@
                         <Border Style="{StaticResource WellStyle}" Margin="0,8,0,0" Padding="12,9">
                             <StackPanel>
                                 <DockPanel LastChildFill="True">
-                                    <Button x:Name="OpenCountriesFolderButton" DockPanel.Dock="Right" Content="Открыть папку"
-                                            VerticalAlignment="Center" Style="{StaticResource GhostButtonStyle}"
-                                            Padding="8,4" FontSize="11.5" Click="OnOpenCountriesFolderClick"
-                                            ToolTip="Открыть папку countries — положите туда .conf файлы AmneziaWG нужных стран."/>
+                                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                                        <Button x:Name="AddConfigButton" Content="Создать конфиг"
+                                                VerticalAlignment="Center" Padding="10,5" FontSize="11.5"
+                                                Click="OnAddConfigClick"
+                                                ToolTip="Открыть окно: вставьте .conf конфиг AmneziaWG с вашего сервера другой страны — NetShield проверит его и сохранит в папку countries."/>
+                                        <Button x:Name="OpenCountriesFolderButton" Content="Открыть папку"
+                                                VerticalAlignment="Center" Style="{StaticResource GhostButtonStyle}"
+                                                Margin="6,0,0,0" Padding="8,4" FontSize="11.5" Click="OnOpenCountriesFolderClick"
+                                                ToolTip="Открыть папку countries — положите туда .conf файлы AmneziaWG нужных стран."/>
+                                    </StackPanel>
                                     <StackPanel VerticalAlignment="Center" Margin="0,0,10,0">
                                         <TextBlock Text="Страна выхода" FontSize="13" FontWeight="SemiBold"
                                                    Foreground="{StaticResource TextPrimaryBrush}"/>

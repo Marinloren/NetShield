@@ -35,7 +35,7 @@ public partial class MainWindow : Window
     private string _activeSourceTitle = string.Empty;
 
     /// <summary>Periodically verifies that the tunnel service is really running while connected.</summary>
-    private readonly DispatcherTimer _tunnelMonitor = new() { Interval = TimeSpan.FromSeconds(6) };
+    private readonly DispatcherTimer _tunnelMonitor = new() { Interval = TimeSpan.FromSeconds(30) };
     private bool _checkingTunnel;
 
     /// <summary>Set by App to wire tray icon events.</summary>
@@ -309,8 +309,13 @@ public partial class MainWindow : Window
         GeneratedConfig? config = await LoadWarpConfigAsync();
         if (config is null) return null;
 
-        IReadOnlyList<CheckItem> items = await _configs.ValidateAsync(config, CancellationToken.None);
-        CheckItem? failed = items.FirstOrDefault(i => i.Status == CheckStatus.Fail);
+        // Validate and resolve in parallel: both touch the same host, and the shared DNS
+        // cache makes the second lookup free.
+        Task<IReadOnlyList<CheckItem>> validation = _configs.ValidateAsync(config, CancellationToken.None);
+        Task<string?> resolution = ResolveEndpointIpAsync(config.Host, CancellationToken.None);
+        await Task.WhenAll(validation, resolution);
+
+        CheckItem? failed = validation.Result.FirstOrDefault(i => i.Status == CheckStatus.Fail);
         if (failed is not null)
         {
             AppendLog($"Сохранённая конфигурация не прошла проверку «{failed.Name}»: {failed.Details} — генерируем новую.", LogLevel.Warning);
@@ -318,7 +323,7 @@ public partial class MainWindow : Window
             return null;
         }
 
-        string? endpointIp = await ResolveEndpointIpAsync(config.Host, CancellationToken.None);
+        string? endpointIp = resolution.Result;
         if (endpointIp is null)
         {
             AppendLog($"Endpoint {config.Host} не резолвится — генерируем новую конфигурацию.", LogLevel.Warning);
@@ -410,15 +415,19 @@ public partial class MainWindow : Window
         GeneratedConfig? config = await LoadCountryFileAsync(country);
         if (config is null) return null;
 
-        IReadOnlyList<CheckItem> items = await _configs.ValidateAsync(config, CancellationToken.None);
-        CheckItem? failed = items.FirstOrDefault(i => i.Status == CheckStatus.Fail);
+        // Validate and resolve in parallel (shared DNS cache).
+        Task<IReadOnlyList<CheckItem>> validation = _configs.ValidateAsync(config, CancellationToken.None);
+        Task<string?> resolution = ResolveEndpointIpAsync(config.Host, CancellationToken.None);
+        await Task.WhenAll(validation, resolution);
+
+        CheckItem? failed = validation.Result.FirstOrDefault(i => i.Status == CheckStatus.Fail);
         if (failed is not null)
         {
             AppendLog($"Конфиг страны {country.Title} не прошёл проверку «{failed.Name}»: {failed.Details}", LogLevel.Error);
             return null;
         }
 
-        string? endpointIp = await ResolveEndpointIpAsync(config.Host, CancellationToken.None);
+        string? endpointIp = resolution.Result;
         if (endpointIp is null)
         {
             AppendLog($"Endpoint {config.Host} конфига страны {country.Title} не резолвится.", LogLevel.Error);
@@ -445,6 +454,7 @@ public partial class MainWindow : Window
         if (!fetched.Success || fetched.Configs.Count == 0)
         {
             AppendLog($"Не удалось получить конфигурацию: {fetched.Message}", LogLevel.Error);
+            AppendLog("Генератор недоступен. Альтернатива: кнопка «Создать конфиг» — вставьте .conf AmneziaWG с вашего сервера другой страны.", LogLevel.Warning);
             return (null, null);
         }
 
@@ -622,7 +632,8 @@ public partial class MainWindow : Window
         finally
         {
             SetBusy(false, "Готово");
-            _tunnelMonitor.Start();
+            // The monitor interval/state is managed by UpdateMonitorInterval via UpdateStatusUi.
+            UpdateMonitorInterval();
         }
     }
 
@@ -886,6 +897,26 @@ public partial class MainWindow : Window
         }
     }
 
+    /// <summary>Opens the paste-a-config dialog and registers the new country config.</summary>
+    private void OnAddConfigClick(object sender, RoutedEventArgs e)
+    {
+        if (_busy) return;
+
+        var dialog = new AddConfigWindow { Owner = this };
+        dialog.ShowDialog();
+        if (dialog.Result is not { } result) return;
+
+        AppendLog($"Конфиг страны сохранён: {result.Country.FileName} → {result.Country.FilePath}", LogLevel.Success);
+
+        LoadCountries();
+        CountryOption? option = FindCountryOption(result.Country);
+        if (option is not null)
+        {
+            // Selecting the new country runs the normal preview/reconnect flow.
+            CountryComboBox.SelectedItem = option;
+        }
+    }
+
     // ------------------------------------------------------------------ kill switch
 
     private async void OnKillSwitchToggled(object sender, RoutedEventArgs e)
@@ -945,23 +976,9 @@ public partial class MainWindow : Window
         }
     }
 
-    /// <summary>Resolves a host to an IPv4 address (or returns it as is when it is already an IP).</summary>
-    private static async Task<string?> ResolveEndpointIpAsync(string host, CancellationToken ct)
-    {
-        if (IPAddress.TryParse(host, out IPAddress? parsed))
-            return parsed.AddressFamily == AddressFamily.InterNetwork ? parsed.ToString() : null;
-
-        try
-        {
-            IPAddress[] addresses = await Dns.GetHostAddressesAsync(host, ct);
-            IPAddress? v4 = addresses.FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork);
-            return v4?.ToString();
-        }
-        catch
-        {
-            return null;
-        }
-    }
+    /// <summary>Resolves a host to an IPv4 address (cached, shared with config validation).</summary>
+    private static Task<string?> ResolveEndpointIpAsync(string host, CancellationToken ct) =>
+        AmneziaConfigService.ResolveEndpointIpAsync(host, ct);
 
     // ------------------------------------------------------------------ state + checks
 
@@ -999,6 +1016,30 @@ public partial class MainWindow : Window
 
         GenerateConfigButton.IsEnabled = !_busy && _currentMode != ShieldMode.Protected;
         TrayService?.UpdateState(_currentMode, _killSwitch);
+        UpdateMonitorInterval();
+    }
+
+    /// <summary>
+    /// Keeps the tunnel monitor cheap: fast polling while connected (quick drop detection),
+    /// rare polling when idle (only looking for externally started tunnels), off during lockdown.
+    /// </summary>
+    private void UpdateMonitorInterval()
+    {
+        switch (_currentMode)
+        {
+            case ShieldMode.Protected:
+                _tunnelMonitor.Interval = TimeSpan.FromSeconds(6);
+                if (!_tunnelMonitor.IsEnabled) _tunnelMonitor.Start();
+                break;
+            case ShieldMode.Disabled:
+                _tunnelMonitor.Interval = TimeSpan.FromSeconds(30);
+                if (!_tunnelMonitor.IsEnabled) _tunnelMonitor.Start();
+                break;
+            default:
+                // EmergencyLockdown: VerifyTunnelStateAsync does nothing in this mode.
+                _tunnelMonitor.Stop();
+                break;
+        }
     }
 
     private void UpdateDetails()
@@ -1155,7 +1196,7 @@ public partial class MainWindow : Window
         BusyBar.Visibility = busy ? Visibility.Visible : Visibility.Collapsed;
         FooterText.Text = status ?? (busy ? "Выполняется…" : "Готово");
 
-        UIElement[] controls = [ConnectButton, RecheckButton, KillSwitchToggle, CountryComboBox, OpenCountriesFolderButton];
+        UIElement[] controls = [ConnectButton, RecheckButton, KillSwitchToggle, CountryComboBox, AddConfigButton, OpenCountriesFolderButton];
         foreach (UIElement control in controls)
             control.IsEnabled = !busy;
 

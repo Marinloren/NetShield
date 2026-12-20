@@ -1,0 +1,68 @@
+<Window x:Class="NetShield.AddConfigWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Создание конфига AmneziaWG"
+        Height="620" Width="680" MinHeight="500" MinWidth="560"
+        WindowStartupLocation="CenterOwner"
+        Background="{StaticResource WindowBgBrush}"
+        Foreground="{StaticResource TextPrimaryBrush}"
+        FontFamily="Segoe UI"
+        TextOptions.TextFormattingMode="Display"
+        UseLayoutRounding="True">
+    <Grid Margin="18,16">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <!-- Header -->
+        <StackPanel Grid.Row="0">
+            <TextBlock Text="СОЗДАНИЕ КОНФИГА" Style="{StaticResource KickerStyle}"/>
+            <TextBlock Text="Свой конфиг AmneziaWG" Style="{StaticResource CardTitleStyle}" Margin="0,2,0,4"/>
+            <TextBlock Style="{StaticResource HintTextStyle}"
+                       Text="Вставьте содержимое .conf файла AmneziaWG с вашего сервера другой страны — от [Interface] и до конца. NetShield проверит обязательные поля и сохранит конфиг в папку countries, после чего страна появится в списке выхода."/>
+        </StackPanel>
+
+        <!-- Country name -->
+        <Border Grid.Row="1" Style="{StaticResource WellStyle}" Padding="12,9" Margin="0,12,0,0">
+            <DockPanel LastChildFill="True">
+                <TextBlock Text="Название страны" Style="{StaticResource FieldLabelStyle}"
+                           VerticalAlignment="Center" Margin="0,0,10,0"/>
+                <TextBox x:Name="CountryNameBox" Style="{StaticResource MonoInputStyle}"
+                         BorderBrush="{StaticResource LineBrush}" BorderThickness="1"
+                         Background="{StaticResource InputBgBrush}" Padding="9,6"
+                         MaxLength="60" TextChanged="OnInputChanged"
+                         ToolTip="Например: Германия, Нидерланды, США. Или английское имя: germany, netherlands, usa — файл назовётся так же."/>
+            </DockPanel>
+        </Border>
+
+        <!-- Config text -->
+        <Border Grid.Row="2" Style="{StaticResource WellStyle}" Margin="0,10,0,0">
+            <TextBox x:Name="ConfigTextBox" Style="{StaticResource MonoInputStyle}"
+                     AcceptsReturn="True" AcceptsTab="True" TextWrapping="NoWrap" Padding="12"
+                     VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"
+                     FontFamily="Consolas, Cascadia Mono, Courier New" FontSize="12"
+                     TextChanged="OnInputChanged"
+                     ToolTip="Скопируйте сюда весь .conf конфиг: [Interface] с PrivateKey, Address, DNS и Jc/Jmin/Jmax/S1-S4/H1-H4, затем [Peer] с PublicKey и Endpoint."/>
+        </Border>
+
+        <!-- Status + buttons -->
+        <Grid Grid.Row="3" Margin="0,12,0,0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+            <TextBlock x:Name="StatusText" Grid.Column="0" VerticalAlignment="Center"
+                       Style="{StaticResource HintTextStyle}"
+                       Text="Вставьте конфиг — поля проверятся автоматически."/>
+            <StackPanel Grid.Column="1" Orientation="Horizontal">
+                <Button x:Name="CancelButton" Content="Отмена" Style="{StaticResource GhostButtonStyle}"
+                        MinWidth="90" Click="OnCancelClick"/>
+                <Button x:Name="SaveButton" Content="Сохранить" Style="{StaticResource PrimaryButtonStyle}"
+                        MinWidth="120" Margin="8,0,0,0" IsEnabled="False" Click="OnSaveClick"/>
+            </StackPanel>
+        </Grid>
+    </Grid>
+</Window>

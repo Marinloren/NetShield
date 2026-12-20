@@ -22,3 +22,5 @@ D:\Download\NetShield-0.7-source\src\NetShield.App\obj\Release\net10.0-windows\N
 D:\Download\NetShield-0.7-source\src\NetShield.App\obj\Release\net10.0-windows\ref\NetShield.dll
 D:\Download\NetShield-0.7-source\src\NetShield.App\obj\Release\net10.0-windows\NetShiel.1D2EDAAC.Up2Date
 D:\Download\NetShield-0.7-source\src\NetShield.App\obj\Release\net10.0-windows\NetShield.App.sourcelink.json
+D:\Download\NetShield-0.7-source\src\NetShield.App\obj\Release\net10.0-windows\AddConfigWindow.baml
+D:\Download\NetShield-0.7-source\src\NetShield.App\obj\Release\net10.0-windows\AddConfigWindow.g.cs

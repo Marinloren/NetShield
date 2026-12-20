@@ -177,26 +177,75 @@ public sealed class AmneziaConfigService
         return config with { Host = host, RawText = string.Join('\n', lines) };
     }
 
-    /// <summary>Static + DNS validation of a generated config.</summary>
+    /// <summary>Static + DNS validation of a generated config. The DNS lookup runs in parallel with the static checks.</summary>
     public async Task<IReadOnlyList<CheckItem>> ValidateAsync(GeneratedConfig? config, CancellationToken ct)
     {
-        var items = new List<CheckItem>();
         if (config is null)
         {
-            items.Add(new CheckItem("Конфигурация", CheckStatus.Warning, "ещё не получена",
-                "Нажмите «Подключиться» — конфигурация AmneziaWG создастся автоматически."));
-            return items;
+            return
+            [
+                new CheckItem("Конфигурация", CheckStatus.Warning, "ещё не получена",
+                    "Нажмите «Подключиться» — конфигурация AmneziaWG создастся автоматически.")
+            ];
         }
 
-        items.Add(CheckPrivateKey(config.PrivateKey));
-        items.Add(CheckKeyPair(config.PrivateKey, config.ClientPublicKey));
-        items.Add(CheckServerPublicKey(config.ServerPublicKey));
-        items.Add(CheckClientAddress(config.ClientAddress));
-        items.Add(CheckEndpointFormat(config));
-        items.Add(CheckDnsList(config.DnsServers));
-        items.Add(CheckAmnezia(config.Obfuscation ?? AmneziaObfuscation.Default));
-        items.Add(await CheckEndpointDnsAsync(config, ct));
+        // Static checks are instant; start the DNS lookup now so both finish together.
+        Task<CheckItem> dnsTask = CheckEndpointDnsAsync(config, ct);
+
+        var items = new List<CheckItem>
+        {
+            CheckPrivateKey(config.PrivateKey),
+            CheckKeyPair(config.PrivateKey, config.ClientPublicKey),
+            CheckServerPublicKey(config.ServerPublicKey),
+            CheckClientAddress(config.ClientAddress),
+            CheckEndpointFormat(config),
+            CheckDnsList(config.DnsServers),
+            CheckAmnezia(config.Obfuscation ?? AmneziaObfuscation.Default)
+        };
+        items.Add(await dnsTask);
         return items;
+    }
+
+    // Short-lived DNS cache shared by validation and the connect flow: endpoint hosts rarely
+    // change between checks, so repeated lookups only add latency and load.
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (string Ip, DateTime UntilUtc)> DnsCache = new();
+    private static readonly TimeSpan DnsCacheTtl = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan DnsNegativeTtl = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// Resolves a host to an IPv4 address (or returns it as is when it is already an IP),
+    /// with a short-lived cache. Failed lookups are cached briefly to avoid hammering DNS.
+    /// </summary>
+    public static async Task<string?> ResolveEndpointIpAsync(string host, CancellationToken ct)
+    {
+        if (IPAddress.TryParse(host, out IPAddress? parsed))
+            return parsed.AddressFamily == AddressFamily.InterNetwork ? parsed.ToString() : null;
+
+        DateTime nowUtc = DateTime.UtcNow;
+        if (DnsCache.TryGetValue(host, out (string Ip, DateTime UntilUtc) cached) && cached.UntilUtc > nowUtc)
+            return cached.Ip.Length == 0 ? null : cached.Ip;
+
+        try
+        {
+            IPAddress[] addresses = await Dns.GetHostAddressesAsync(host, ct);
+            IPAddress? v4 = addresses.FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork);
+            if (v4 is not null)
+            {
+                DnsCache[host] = (v4.ToString(), nowUtc + DnsCacheTtl);
+                return v4.ToString();
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch
+        {
+            // negative results are cached below
+        }
+
+        DnsCache[host] = (string.Empty, nowUtc + DnsNegativeTtl);
+        return null;
     }
 
     public async Task<string> SaveAsync(GeneratedConfig config, string path, CancellationToken ct)
@@ -339,18 +388,10 @@ public sealed class AmneziaConfigService
         if (IPAddress.TryParse(config.Host, out _))
             return new CheckItem("Адрес endpoint", CheckStatus.Ok, config.Host);
 
-        try
-        {
-            IPAddress[] addresses = await Dns.GetHostAddressesAsync(config.Host, ct);
-            IPAddress? v4 = addresses.FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork) ?? addresses.FirstOrDefault();
-            return v4 is not null
-                ? new CheckItem("Адрес endpoint", CheckStatus.Ok, $"{config.Host} → {v4}")
-                : new CheckItem("Адрес endpoint", CheckStatus.Warning, $"{config.Host} не резолвится");
-        }
-        catch (Exception ex)
-        {
-            return new CheckItem("Адрес endpoint", CheckStatus.Warning, $"{config.Host}: {ex.GetType().Name}",
+        string? ip = await ResolveEndpointIpAsync(config.Host, ct);
+        return ip is not null
+            ? new CheckItem("Адрес endpoint", CheckStatus.Ok, $"{config.Host} → {ip}")
+            : new CheckItem("Адрес endpoint", CheckStatus.Warning, $"{config.Host} не резолвится",
                 "Не удалось определить IP endpoint — проверьте подключение к интернету.");
-        }
     }
 }

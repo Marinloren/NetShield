@@ -145,6 +145,26 @@ public sealed class CountryConfigService
         catch { /* selection persistence is best effort */ }
     }
 
+    /// <summary>
+    /// Maps a human country title ("Германия", "Netherlands", "usa") back to a canonical
+    /// file-name key ("germany", "netherlands", "usa") so pasted configs get stable names.
+    /// Returns null when the title is not a known country.
+    /// </summary>
+    public static string? FileNameForTitle(string title)
+    {
+        string trimmed = title.Trim();
+        if (trimmed.Length == 0) return null;
+
+        foreach ((string key, string value) in KnownCountries)
+        {
+            if (string.Equals(value, trimmed, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(key, trimmed, StringComparison.OrdinalIgnoreCase))
+                return key;
+        }
+
+        return null;
+    }
+
     /// <summary>Turns a file name like "germany-frankfurt-awg" into a readable country title.</summary>
     public static string DisplayName(string fileName)
     {
