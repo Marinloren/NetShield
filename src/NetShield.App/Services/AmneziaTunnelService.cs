@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.IO;
+using System.Runtime.InteropServices;
 
 namespace NetShield.Services;
 
@@ -106,19 +107,79 @@ public sealed class AmneziaTunnelService
     }
 
     /// <summary>True when the tunnel service exists and is running.</summary>
-    public async Task<bool> IsRunningAsync(string tunnelName, CancellationToken ct)
+    public Task<bool> IsRunningAsync(string tunnelName, CancellationToken ct) =>
+        Task.Run(() => QueryServiceState(ServiceName(tunnelName)) == ServiceState.Running, ct);
+
+    private static Task<bool> IsInstalledAsync(string tunnelName, CancellationToken ct) =>
+        Task.Run(() => QueryServiceState(ServiceName(tunnelName)) != ServiceState.NotFound, ct);
+
+    private enum ServiceState
     {
-        var (exitCode, output) = await RunAsync(ScExecutable, ["query", ServiceName(tunnelName)], ct);
-        return exitCode == 0 && output.Contains("RUNNING", StringComparison.OrdinalIgnoreCase);
+        NotFound,
+        Stopped,
+        Running
     }
 
-    private static async Task<bool> IsInstalledAsync(string tunnelName, CancellationToken ct)
+    /// <summary>
+    /// Reads the service state directly through advapi32 (QueryServiceStatus) instead of spawning
+    /// sc.exe. This keeps the periodic tunnel monitor cheap: no process creation, just API calls.
+    /// </summary>
+    private static ServiceState QueryServiceState(string serviceName)
     {
-        var (exitCode, _) = await RunAsync(ScExecutable, ["query", ServiceName(tunnelName)], ct);
-        return exitCode == 0;
+        IntPtr scm = OpenSCManager(null, null, ScManagerConnect);
+        if (scm == IntPtr.Zero) return ServiceState.NotFound;
+
+        try
+        {
+            IntPtr service = OpenService(scm, serviceName, ServiceQueryStatus);
+            if (service == IntPtr.Zero) return ServiceState.NotFound;
+
+            try
+            {
+                return QueryServiceStatus(service, out SERVICE_STATUS status) && status.dwCurrentState == Win32ServiceRunning
+                    ? ServiceState.Running
+                    : ServiceState.Stopped;
+            }
+            finally
+            {
+                CloseServiceHandle(service);
+            }
+        }
+        finally
+        {
+            CloseServiceHandle(scm);
+        }
     }
 
-    private static string ScExecutable => Path.Combine(Environment.SystemDirectory, "sc.exe");
+    private const int ScManagerConnect = 0x0001;
+    private const int ServiceQueryStatus = 0x0004;
+    private const int Win32ServiceRunning = 4;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SERVICE_STATUS
+    {
+        public int dwServiceType;
+        public int dwCurrentState;
+        public int dwControlsAccepted;
+        public int dwWin32ExitCode;
+        public int dwServiceSpecificExitCode;
+        public int dwCheckPoint;
+        public int dwWaitHint;
+    }
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+    private static extern IntPtr OpenSCManager(string? lpMachineName, string? lpDatabaseName, int dwDesiredAccess);
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+    private static extern IntPtr OpenService(IntPtr hSCManager, string lpServiceName, int dwDesiredAccess);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool QueryServiceStatus(IntPtr hService, out SERVICE_STATUS lpServiceStatus);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CloseServiceHandle(IntPtr hSCObject);
 
     private static async Task<(int ExitCode, string Output)> RunAsync(string fileName, IEnumerable<string> arguments, CancellationToken ct)
     {
