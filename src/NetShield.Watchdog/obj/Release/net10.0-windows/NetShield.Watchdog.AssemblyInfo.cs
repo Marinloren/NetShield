@@ -13,7 +13,7 @@ using System.Reflection;
 [assembly: System.Reflection.AssemblyCompanyAttribute("NetShield.Watchdog")]
 [assembly: System.Reflection.AssemblyConfigurationAttribute("Release")]
 [assembly: System.Reflection.AssemblyFileVersionAttribute("1.0.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0")]
+[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0+ab418ba4ee04cb271b58f8b26a137d55493eaed7")]
 [assembly: System.Reflection.AssemblyProductAttribute("NetShield.Watchdog")]
 [assembly: System.Reflection.AssemblyTitleAttribute("NetShield.Watchdog")]
 [assembly: System.Reflection.AssemblyVersionAttribute("1.0.0.0")]

@@ -34,6 +34,10 @@ public partial class MainWindow : Window
     private bool _countryPopulating;
     private string _activeSourceTitle = string.Empty;
 
+    /// <summary>Periodically verifies that the tunnel service is really running while connected.</summary>
+    private readonly DispatcherTimer _tunnelMonitor = new() { Interval = TimeSpan.FromSeconds(6) };
+    private bool _checkingTunnel;
+
     /// <summary>Set by App to wire tray icon events.</summary>
     public TrayIconService? TrayService { get; set; }
 
@@ -44,6 +48,9 @@ public partial class MainWindow : Window
 
         // Hide to tray instead of closing.
         Closing += OnWindowClosing;
+
+        _tunnelMonitor.Tick += async (_, _) => await VerifyTunnelStateAsync();
+        _tunnelMonitor.Start();
     }
 
     private void OnWindowClosing(object? sender, System.ComponentModel.CancelEventArgs e)
@@ -84,15 +91,15 @@ public partial class MainWindow : Window
                 AppendLog($"Аудит файрвола пропущен: {ex.Message}", LogLevel.Error);
             }
 
-            // Restore the connected state only when the tunnel service is really running.
+            // Verify the real tunnel state: restore protection, adopt an existing tunnel, or clean up a dead one.
             try
             {
+                bool running = false;
+                try { running = await _tunnel.IsRunningAsync(AmneziaConfigService.TunnelName, CancellationToken.None); }
+                catch { /* treat as not running */ }
+
                 if (_currentMode == ShieldMode.Protected)
                 {
-                    bool running = false;
-                    try { running = await _tunnel.IsRunningAsync(AmneziaConfigService.TunnelName, CancellationToken.None); }
-                    catch { /* treat as not running */ }
-
                     if (!running)
                     {
                         if (_killSwitch)
@@ -118,7 +125,14 @@ public partial class MainWindow : Window
                         _currentMode = res.ActiveMode;
                     }
                 }
-                else if (_currentMode == ShieldMode.Disabled && _killSwitch)
+                else if (running)
+                {
+                    // The tunnel service is still running from an earlier session — adopt the existing
+                    // connection instead of starting a second one or reporting "не подключено".
+                    AppendLog("Обнаружено уже существующее подключение AmneziaWG — проверяем и восстанавливаем защиту.", LogLevel.Info);
+                    await AdoptExistingTunnelAsync(fromInitialize: true);
+                }
+                else if (_killSwitch)
                 {
                     // Kill Switch is on: block direct traffic until the tunnel is connected.
                     var locked = await _policyManager.EnableEmergencyLockdownAsync(
@@ -529,12 +543,188 @@ public partial class MainWindow : Window
         }
     }
 
+    // ------------------------------------------------------------------ tunnel state verification
+
+    /// <summary>
+    /// Periodic check while the window is open (also in the tray): verifies that the tunnel service is
+    /// really running when connected, adopts an already running tunnel, or handles an unexpected drop.
+    /// </summary>
+    private async Task VerifyTunnelStateAsync()
+    {
+        if (_busy || _checkingTunnel) return;
+        if (_currentMode is not (ShieldMode.Protected or ShieldMode.Disabled)) return;
+
+        _checkingTunnel = true;
+        try
+        {
+            bool running;
+            try { running = await _tunnel.IsRunningAsync(AmneziaConfigService.TunnelName, CancellationToken.None); }
+            catch { return; }
+
+            if (_busy) return;
+
+            if (_currentMode == ShieldMode.Protected && !running)
+            {
+                await HandleTunnelLostAsync("Туннель AmneziaWG остановился неожиданно (аварийное отключение)");
+            }
+            else if (_currentMode == ShieldMode.Disabled && running)
+            {
+                AppendLog("Обнаружено уже существующее подключение AmneziaWG — синхронизируем состояние.", LogLevel.Info);
+                await AdoptExistingTunnelAsync();
+            }
+        }
+        finally
+        {
+            _checkingTunnel = false;
+        }
+    }
+
+    /// <summary>Handles an unexpected tunnel stop: disconnects the service and applies the correct firewall mode.</summary>
+    private async Task HandleTunnelLostAsync(string reason)
+    {
+        _tunnelMonitor.Stop();
+        SetBusy(true, "Туннель AmneziaWG остановился…");
+        try
+        {
+            AppendLog($"{reason}.", LogLevel.Warning);
+
+            TunnelCommandResult stopped = await _tunnel.DisconnectAsync(AmneziaConfigService.TunnelName, CancellationToken.None);
+            if (stopped.Success)
+                AppendLog("Служба туннеля остановлена.", LogLevel.Info);
+
+            if (_killSwitch)
+            {
+                var locked = await _policyManager.EnableEmergencyLockdownAsync(
+                    "Туннель AmneziaWG оборвался", Array.Empty<string>(), CancellationToken.None);
+                _currentMode = locked.ActiveMode;
+                AppendLog(locked.Success ? "Kill Switch активен — интернет заблокирован до восстановления VPN." : locked.Message,
+                    locked.Success ? LogLevel.Warning : LogLevel.Error);
+            }
+            else
+            {
+                var res = await _policyManager.DisableAtomicAsync(CancellationToken.None);
+                _currentMode = res.ActiveMode;
+                AppendLog(res.Success
+                        ? "Отключение выполнено корректно: правила защиты сняты, интернет восстановлен. Нажмите «Подключиться» для повторного подключения."
+                        : res.Message,
+                    res.Success ? LogLevel.Warning : LogLevel.Error);
+            }
+
+            UpdateStatusUi();
+            TrayService?.ShowNotification("NetShield: VPN отключён",
+                _killSwitch ? "Туннель AmneziaWG оборвался — Kill Switch блокирует интернет." : "Туннель AmneziaWG оборвался — защита снята.");
+            await RunConnectivityCheckAsync(announce: false);
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"Ошибка обработки обрыва туннеля: {ex.Message}", LogLevel.Error);
+        }
+        finally
+        {
+            SetBusy(false, "Готово");
+            _tunnelMonitor.Start();
+        }
+    }
+
+    /// <summary>
+    /// Adopts a tunnel service that is already running (started in an earlier session or externally):
+    /// verifies its config, applies firewall rules around it and switches the UI to "Подключено".
+    /// </summary>
+    private async Task AdoptExistingTunnelAsync(bool fromInitialize = false)
+    {
+        if (!fromInitialize) SetBusy(true, "Проверяем существующее подключение AmneziaWG…");
+        try
+        {
+            GeneratedConfig? config = null;
+            try
+            {
+                if (File.Exists(AmneziaConfigService.DefaultConfigPath))
+                {
+                    string text = await File.ReadAllTextAsync(AmneziaConfigService.DefaultConfigPath);
+                    AmneziaConfigService.TryParse(text, out config, out _);
+                }
+            }
+            catch { /* treated as missing config below */ }
+
+            string? endpointIp = config is null ? null : await ResolveEndpointIpAsync(config.Host, CancellationToken.None);
+            if (config is null || endpointIp is null)
+            {
+                AppendLog("Запущенный туннель AmneziaWG обнаружен, но рабочий конфиг не найден — останавливаем туннель.", LogLevel.Warning);
+                await _tunnel.DisconnectAsync(AmneziaConfigService.TunnelName, CancellationToken.None);
+                var cleanup = _killSwitch
+                    ? await _policyManager.EnableEmergencyLockdownAsync("KillSwitch: туннель без конфига", Array.Empty<string>(), CancellationToken.None)
+                    : await _policyManager.DisableAtomicAsync(CancellationToken.None);
+                _currentMode = cleanup.ActiveMode;
+                UpdateStatusUi();
+                return;
+            }
+
+            if (!IPAddress.TryParse(config.Host, out _))
+            {
+                config = AmneziaConfigService.RewriteEndpoint(config, endpointIp);
+                await _configs.SaveAsync(config, AmneziaConfigService.DefaultConfigPath, CancellationToken.None);
+            }
+
+            string[] dnsServers = config.DnsServers
+                .Split([',', ';'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .ToArray();
+            var snapshot = new PolicySnapshot(
+                Guid.NewGuid(),
+                DateTimeOffset.UtcNow,
+                ShieldMode.Protected,
+                AmneziaConfigService.TunnelName,
+                [endpointIp],
+                dnsServers,
+                true,
+                string.Empty,
+                VpnPort: config.Port);
+
+            var apply = await _policyManager.ApplyAtomicAsync(snapshot, CancellationToken.None);
+            if (!apply.Success)
+            {
+                AppendLog($"Не удалось восстановить правила файрвола для существующего туннеля: {apply.Message}", LogLevel.Error);
+                await _tunnel.DisconnectAsync(AmneziaConfigService.TunnelName, CancellationToken.None);
+                var fallback = _killSwitch
+                    ? await _policyManager.EnableEmergencyLockdownAsync("KillSwitch: правила не применены", Array.Empty<string>(), CancellationToken.None)
+                    : await _policyManager.DisableAtomicAsync(CancellationToken.None);
+                _currentMode = fallback.ActiveMode;
+                UpdateStatusUi();
+                return;
+            }
+
+            _config = config;
+            _activeSourceTitle = _selectedCountry?.Title ?? "WARP";
+            _currentMode = ShieldMode.Protected;
+            AppendLog("Существующее подключение AmneziaWG подтверждено: туннель работает, правила файрвола применены.", LogLevel.Success);
+
+            UpdateDetails();
+            await ValidateConfigAsync(announce: false);
+            UpdateStatusUi();
+            TrayService?.ShowNotification("NetShield подключён", $"AmneziaWG · {config.Endpoint} (существующее подключение)");
+            await RunConnectivityCheckAsync(announce: false);
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"Ошибка проверки существующего подключения: {ex.Message}", LogLevel.Error);
+        }
+        finally
+        {
+            if (!fromInitialize) SetBusy(false, "Готово");
+        }
+    }
+
     private async Task DisconnectAsync(bool runChecks = true)
     {
         SetBusy(true, "Отключаемся…");
         try
         {
+            bool wasRunning = false;
+            try { wasRunning = await _tunnel.IsRunningAsync(AmneziaConfigService.TunnelName, CancellationToken.None); }
+            catch { /* treat as not running */ }
+
             TunnelCommandResult stopped = await _tunnel.DisconnectAsync(AmneziaConfigService.TunnelName, CancellationToken.None);
+            if (!wasRunning)
+                AppendLog("Туннель AmneziaWG уже не был запущен — выполняем корректное отключение.", LogLevel.Warning);
             AppendLog(stopped.Message, stopped.Success ? LogLevel.Success : LogLevel.Warning);
 
             if (_killSwitch)
@@ -868,6 +1058,11 @@ public partial class MainWindow : Window
     private async void OnRecheckClick(object sender, RoutedEventArgs e)
     {
         if (_busy) return;
+
+        // Verify the real tunnel state first: adopt an existing tunnel or handle an unexpected drop.
+        await VerifyTunnelStateAsync();
+        if (_busy) return;
+
         SetBusy(true, "Проверяем…");
         try
         {

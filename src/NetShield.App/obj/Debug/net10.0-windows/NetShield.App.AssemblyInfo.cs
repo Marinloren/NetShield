@@ -12,11 +12,11 @@ using System.Reflection;
 
 [assembly: System.Reflection.AssemblyCompanyAttribute("NetShield")]
 [assembly: System.Reflection.AssemblyConfigurationAttribute("Debug")]
-[assembly: System.Reflection.AssemblyFileVersionAttribute("0.8.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersionAttribute("0.8.0+ba05a4534d2cbc6cbcbda87aa9d0375e2085edcd")]
+[assembly: System.Reflection.AssemblyFileVersionAttribute("0.9.0.0")]
+[assembly: System.Reflection.AssemblyInformationalVersionAttribute("0.9.0+ab418ba4ee04cb271b58f8b26a137d55493eaed7")]
 [assembly: System.Reflection.AssemblyProductAttribute("NetShield")]
 [assembly: System.Reflection.AssemblyTitleAttribute("NetShield")]
-[assembly: System.Reflection.AssemblyVersionAttribute("0.8.0.0")]
+[assembly: System.Reflection.AssemblyVersionAttribute("0.9.0.0")]
 [assembly: System.Runtime.Versioning.TargetPlatformAttribute("Windows7.0")]
 [assembly: System.Runtime.Versioning.SupportedOSPlatformAttribute("Windows7.0")]
 
