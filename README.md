@@ -1,4 +1,4 @@
-# NetShield 0.9 — AmneziaWG для Windows
+﻿# NetShield 1.0 — AmneziaWG для Windows
 
 **NetShield** — экспериментальное Windows-приложение для управления VPN-подключением на базе
 **AmneziaWG** и защиты сетевого трафика с помощью правил Windows Defender Firewall.
@@ -122,7 +122,7 @@ NetShield содержит механизм управления политик�
 ## Установка
 
 1. Скачайте архив последнего релиза со страницы
-   [Releases](https://github.com/Marinloren/NetShield/releases) (`NetShield-0.9-win-x64.zip`).
+   [Releases](https://github.com/Marinloren/NetShield/releases) (`NetShield-1.0-win-x64.zip`).
 2. Распакуйте в любую папку (например, `C:\NetShield`) и запустите `NetShield.exe`.
 3. При первом запуске подтвердите запрос прав администратора.
 

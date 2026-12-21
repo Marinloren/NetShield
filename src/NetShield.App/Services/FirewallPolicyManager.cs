@@ -42,6 +42,7 @@ public interface IFirewallPolicyManager
     Task<PolicyApplyResult> DisableAtomicAsync(CancellationToken ct);
     Task<PolicyAuditReport> AuditAndRepairAsync(CancellationToken ct);
     PolicySnapshot? LoadPersistedSnapshot();
+    Task<int> CleanupOrphanedRulesAsync(CancellationToken ct);
 }
 
 public sealed class FirewallPolicyManager : IFirewallPolicyManager
@@ -54,6 +55,48 @@ public sealed class FirewallPolicyManager : IFirewallPolicyManager
     private static readonly string StateFilePath = Path.Combine(StateDir, "policy-state.json");
 
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
+
+    /// <summary>
+    /// Removes all NetShield firewall rules and the orphaned IPv6 rule from previous runs.
+    /// Called at startup to prevent accumulation of stale rules.
+    /// </summary>
+    public async Task<int> CleanupOrphanedRulesAsync(CancellationToken ct)
+    {
+        using var mutex = AcquireMutex();
+        int removed = 0;
+
+        try
+        {
+            // Remove all NetShield_ prefixed rules (old batches, lockdowns, rollbacks).
+            removed += await RemoveRulesByPrefixAsync(RulePrefix, exceptTag: null, ct);
+
+            // Remove the orphaned _Block_IPv6_Out rule (created without the NetShield_ prefix in older versions).
+            string output = await RunNetshAsync("advfirewall firewall show rule name=all", ct);
+            var ipv6Orphans = output.Split('\n')
+                .Select(l => l.Trim())
+                .Where(l => l.StartsWith("Rule Name:", StringComparison.OrdinalIgnoreCase))
+                .Select(l => l["Rule Name:".Length..].Trim())
+                .Where(n => n.Equals("_Block_IPv6_Out", StringComparison.OrdinalIgnoreCase))
+                .Distinct()
+                .ToList();
+
+            foreach (string name in ipv6Orphans)
+            {
+                try
+                {
+                    await RunNetshAsync($"advfirewall firewall delete rule name=\"{name}\"", ct);
+                    removed++;
+                }
+                catch { /* best effort */ }
+            }
+
+            return removed;
+        }
+        catch
+        {
+            return removed; // best effort
+        }
+    }
 
     public async Task<PolicyApplyResult> ApplyAtomicAsync(PolicySnapshot snapshot, CancellationToken ct)
     {
@@ -267,7 +310,7 @@ public sealed class FirewallPolicyManager : IFirewallPolicyManager
     }
 
 
-    private static async Task RemoveRulesByPrefixAsync(string prefix, string? exceptTag, CancellationToken ct)
+    private static async Task<int> RemoveRulesByPrefixAsync(string prefix, string? exceptTag, CancellationToken ct)
     {
         string output = await RunNetshAsync("advfirewall firewall show rule name=all", ct);
         var names = output.Split('\n')
@@ -279,8 +322,18 @@ public sealed class FirewallPolicyManager : IFirewallPolicyManager
             .Distinct()
             .ToList();
 
+        int removed = 0;
         foreach (string name in names)
-            await RunNetshAsync($"advfirewall firewall delete rule name=\"{name}\"", ct);
+        {
+            try
+            {
+                await RunNetshAsync($"advfirewall firewall delete rule name=\"{name}\"", ct);
+                removed++;
+            }
+            catch { /* best effort: some rules may already be gone */ }
+        }
+
+        return removed;
     }
 
     private static async Task SafeRemoveTagAsync(string tag)

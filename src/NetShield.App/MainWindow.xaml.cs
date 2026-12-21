@@ -71,6 +71,18 @@ public partial class MainWindow : Window
         SetBusy(true, "Проверяем правила файрвола…");
         try
         {
+            // Clean up orphaned rules from previous runs before auditing.
+            try
+            {
+                int removed = await _policyManager.CleanupOrphanedRulesAsync(CancellationToken.None);
+                if (removed > 0)
+                    AppendLog($"Очистка файрвола: удалено устаревших правил: {removed}.", LogLevel.Info);
+            }
+            catch (Exception ex)
+            {
+                AppendLog($"Не удалось очистить устаревшие правила файрвола: {ex.Message}", LogLevel.Warning);
+            }
+
             try
             {
                 var audit = await _policyManager.AuditAndRepairAsync(CancellationToken.None);
