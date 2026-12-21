@@ -51,6 +51,9 @@ public partial class App : System.Windows.Application
 
     protected override void OnExit(ExitEventArgs e)
     {
+        // Stop the background watchdog together with the app.
+        (MainWindow as MainWindow)?.StopWatchdog();
+
         _tray?.Dispose();
         base.OnExit(e);
     }

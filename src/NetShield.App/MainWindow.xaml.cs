@@ -21,6 +21,7 @@ public partial class MainWindow : Window
     private readonly AmneziaInstallerService _installer = new();
     private readonly ConnectivityService _connectivityService = new();
     private readonly CountryConfigService _countries = new();
+    private readonly WatchdogService _watchdog = new();
 
     private readonly List<LogEntry> _log = [];
     private ShieldMode _currentMode = ShieldMode.Disabled;
@@ -61,6 +62,9 @@ public partial class MainWindow : Window
         Hide();
         TrayService.ShowNotification("NetShield свёрнут в трей", "Дважды кликните по иконке, чтобы открыть окно.");
     }
+
+    /// <summary>Stops the background watchdog. Called by App on application exit.</summary>
+    public void StopWatchdog() => _watchdog.Stop();
 
     private async Task InitializeAsync()
     {
@@ -329,6 +333,11 @@ public partial class MainWindow : Window
             AppendLog(started.Message, LogLevel.Success);
             UpdateStatusUi();
             TrayService?.ShowNotification("NetShield подключён", $"AmneziaWG · {config.Endpoint}");
+
+            // Start the background watchdog while the tunnel is up (it audits firewall rules
+            // every 15 s and exits automatically when this app closes).
+            _watchdog.Start(msg => AppendLog(msg));
+
             await RunConnectivityCheckAsync(announce: false);
         }
         catch (Exception ex)
@@ -661,6 +670,9 @@ public partial class MainWindow : Window
         {
             AppendLog($"{reason}.", LogLevel.Warning);
 
+            // The tunnel is gone — the watchdog has nothing to protect anymore.
+            _watchdog.Stop();
+
             TunnelCommandResult stopped = await _tunnel.DisconnectAsync(AmneziaConfigService.TunnelName, CancellationToken.None);
             if (stopped.Success)
                 AppendLog("Служба туннеля остановлена.", LogLevel.Info);
@@ -775,6 +787,9 @@ public partial class MainWindow : Window
             await ValidateConfigAsync(announce: false);
             UpdateStatusUi();
             TrayService?.ShowNotification("NetShield подключён", $"AmneziaWG · {config.Endpoint} (существующее подключение)");
+
+            // Keep the watchdog running for the adopted tunnel as well.
+            _watchdog.Start(msg => AppendLog(msg));
             await RunConnectivityCheckAsync(announce: false);
         }
         catch (Exception ex)
@@ -792,6 +807,9 @@ public partial class MainWindow : Window
         SetBusy(true, "Отключаемся…");
         try
         {
+            // Stop the background watchdog first — the tunnel is going down.
+            _watchdog.Stop();
+
             bool wasRunning = false;
             try { wasRunning = await _tunnel.IsRunningAsync(AmneziaConfigService.TunnelName, CancellationToken.None); }
             catch { /* treat as not running */ }
@@ -1182,6 +1200,83 @@ public partial class MainWindow : Window
         }
     }
 
+    /// <summary>Opens the tunnel settings dialog and applies changes if the user saves.</summary>
+    private async void OnTunnelSettingsClick(object sender, RoutedEventArgs e)
+    {
+        if (_busy || _config is null) return;
+
+        var dialog = new TunnelSettingsWindow(_config) { Owner = this };
+        dialog.ShowDialog();
+        if (dialog.Result is not { } updated) return;
+
+        // Regenerate the raw .conf text with the new parameters.
+        string rawText = BuildRawTextFromConfig(updated);
+        GeneratedConfig newConfig = updated with { RawText = rawText };
+
+        // Save the updated config.
+        try
+        {
+            await _configs.SaveAsync(newConfig, AmneziaConfigService.DefaultConfigPath, CancellationToken.None);
+            _config = newConfig;
+            AppendLog("Параметры туннеля обновлены. Перезапускаю туннель…", LogLevel.Info);
+
+            // Restart the tunnel with the new config.
+            if (_currentMode == ShieldMode.Protected)
+            {
+                await DisconnectAsync(runChecks: false);
+                await ConnectAsync();
+            }
+            else
+            {
+                UpdateDetails();
+                await ValidateConfigAsync(announce: false);
+            }
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"Не удалось сохранить параметры туннеля: {ex.Message}", LogLevel.Error);
+        }
+    }
+
+    /// <summary>Builds the raw .conf text from a GeneratedConfig record.</summary>
+    private static string BuildRawTextFromConfig(GeneratedConfig config)
+    {
+        var lines = new List<string>
+        {
+            "[Interface]",
+            $"PrivateKey = {config.PrivateKey}",
+            $"Address = {config.ClientAddress}",
+            $"DNS = {config.DnsServers}",
+            $"MTU = {config.Mtu}"
+        };
+
+        // Add obfuscation parameters if present.
+        if (config.Obfuscation is { } obf)
+        {
+            lines.Add($"Jc = {obf.Jc}");
+            lines.Add($"Jmin = {obf.Jmin}");
+            lines.Add($"Jmax = {obf.Jmax}");
+            lines.Add($"S1 = {obf.S1}");
+            lines.Add($"S2 = {obf.S2}");
+            lines.Add($"S3 = {obf.S3}");
+            lines.Add($"S4 = {obf.S4}");
+            lines.Add($"H1 = {obf.H1}");
+            lines.Add($"H2 = {obf.H2}");
+            lines.Add($"H3 = {obf.H3}");
+            lines.Add($"H4 = {obf.H4}");
+            if (!string.IsNullOrWhiteSpace(obf.I1))
+                lines.Add($"I1 = {obf.I1}");
+        }
+
+        lines.Add("");
+        lines.Add("[Peer]");
+        lines.Add($"PublicKey = {config.ServerPublicKey}");
+        lines.Add($"Endpoint = {config.Endpoint}");
+        lines.Add($"PersistentKeepalive = {config.KeepAliveSeconds}");
+
+        return string.Join("\n", lines) + "\n";
+    }
+
     private async Task RunConnectivityCheckAsync(bool announce)
     {
         bool owned = !_busy;
@@ -1189,7 +1284,9 @@ public partial class MainWindow : Window
 
         try
         {
-            var report = await _connectivityService.CheckAsync(_currentMode, CancellationToken.None);
+            // Pass the config's DNS servers so the tunnel DNS probe can use them.
+            string? configDns = _config?.DnsServers;
+            var report = await _connectivityService.CheckAsync(_currentMode, CancellationToken.None, configDns);
             ConnectivityList.ItemsSource = report.Items;
             ConnectivitySummary.Text = $"{CheckItemSummary.Build(report.Items)} · {report.CheckedAtLocal}";
 
@@ -1259,7 +1356,7 @@ public partial class MainWindow : Window
         BusyBar.Visibility = busy ? Visibility.Visible : Visibility.Collapsed;
         FooterText.Text = status ?? (busy ? "Выполняется…" : "Готово");
 
-        UIElement[] controls = [ConnectButton, RecheckButton, KillSwitchToggle, CountryComboBox, AddConfigButton, OpenCountriesFolderButton];
+        UIElement[] controls = [ConnectButton, RecheckButton, TunnelSettingsButton, KillSwitchToggle, CountryComboBox, AddConfigButton, OpenCountriesFolderButton];
         foreach (UIElement control in controls)
             control.IsEnabled = !busy;
 

@@ -1,0 +1,101 @@
+<Window x:Class="NetShield.TunnelSettingsWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Настройка туннеля" Height="520" Width="480"
+        WindowStartupLocation="CenterOwner"
+        Icon="/Assets/app-icon.ico"
+        Background="{StaticResource WindowBgBrush}"
+        Foreground="{StaticResource TextPrimaryBrush}"
+        FontFamily="Segoe UI"
+        TextOptions.TextFormattingMode="Display"
+        UseLayoutRounding="True">
+    <Grid Margin="18">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <!-- Header -->
+        <StackPanel Grid.Row="0" Margin="0,0,0,16">
+            <TextBlock Text="НАСТРОЙКА ТУННЕЛЯ" Style="{StaticResource KickerStyle}"/>
+            <TextBlock Text="Изменение параметров AmneziaWG" Style="{StaticResource CardTitleStyle}" Margin="0,2,0,4"/>
+            <TextBlock Style="{StaticResource HintTextStyle}"
+                       Text="Измените endpoint, порт, MTU или DNS. После сохранения туннель будет перезапущен с новыми параметрами."/>
+        </StackPanel>
+
+        <!-- Settings -->
+        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
+            <StackPanel>
+                <!-- Endpoint -->
+                <Border Style="{StaticResource WellStyle}" Padding="12" Margin="0,0,0,10">
+                    <StackPanel>
+                        <TextBlock Text="Endpoint (сервер)" Style="{StaticResource FieldLabelStyle}"/>
+                        <TextBox x:Name="HostTextBox" Style="{StaticResource MonoInputStyle}"
+                                 BorderBrush="{StaticResource LineBrush}" BorderThickness="1"
+                                 Background="{StaticResource InputBgBrush}" Padding="9,6"
+                                 ToolTip="IP-адрес или домен сервера AmneziaWG"/>
+                    </StackPanel>
+                </Border>
+
+                <!-- Port -->
+                <Border Style="{StaticResource WellStyle}" Padding="12" Margin="0,0,0,10">
+                    <StackPanel>
+                        <TextBlock Text="Порт" Style="{StaticResource FieldLabelStyle}"/>
+                        <TextBox x:Name="PortTextBox" Style="{StaticResource MonoInputStyle}"
+                                 BorderBrush="{StaticResource LineBrush}" BorderThickness="1"
+                                 Background="{StaticResource InputBgBrush}" Padding="9,6"
+                                 ToolTip="UDP-порт сервера (обычно 4500 для WARP)"/>
+                    </StackPanel>
+                </Border>
+
+                <!-- MTU -->
+                <Border Style="{StaticResource WellStyle}" Padding="12" Margin="0,0,0,10">
+                    <StackPanel>
+                        <TextBlock Text="MTU" Style="{StaticResource FieldLabelStyle}"/>
+                        <TextBox x:Name="MtuTextBox" Style="{StaticResource MonoInputStyle}"
+                                 BorderBrush="{StaticResource LineBrush}" BorderThickness="1"
+                                 Background="{StaticResource InputBgBrush}" Padding="9,6"
+                                 ToolTip="Maximum Transmission Unit (обычно 1280–1420)"/>
+                    </StackPanel>
+                </Border>
+
+                <!-- DNS -->
+                <Border Style="{StaticResource WellStyle}" Padding="12" Margin="0,0,0,10">
+                    <StackPanel>
+                        <TextBlock Text="DNS-серверы" Style="{StaticResource FieldLabelStyle}"/>
+                        <ComboBox x:Name="DnsPresetComboBox" Style="{StaticResource DarkComboBoxStyle}"
+                                  Height="32" Margin="0,0,0,8"
+                                  SelectionChanged="OnDnsPresetChanged"
+                                  ToolTip="Выберите пресет DNS или введите свои серверы"/>
+                        <TextBox x:Name="DnsTextBox" Style="{StaticResource MonoInputStyle}"
+                                 BorderBrush="{StaticResource LineBrush}" BorderThickness="1"
+                                 Background="{StaticResource InputBgBrush}" Padding="9,6"
+                                 ToolTip="DNS-серверы через запятую (например: 1.1.1.1, 8.8.8.8)"/>
+                        <TextBlock Style="{StaticResource HintTextStyle}" Margin="0,4,0,0"
+                                   Text="DNS-серверы из конфига. Файрвол разрешает к ним трафик при активном VPN."/>
+                    </StackPanel>
+                </Border>
+
+                <!-- KeepAlive -->
+                <Border Style="{StaticResource WellStyle}" Padding="12" Margin="0,0,0,10">
+                    <StackPanel>
+                        <TextBlock Text="KeepAlive (секунды)" Style="{StaticResource FieldLabelStyle}"/>
+                        <TextBox x:Name="KeepAliveTextBox" Style="{StaticResource MonoInputStyle}"
+                                 BorderBrush="{StaticResource LineBrush}" BorderThickness="1"
+                                 Background="{StaticResource InputBgBrush}" Padding="9,6"
+                                 ToolTip="Период keepalive-пакетов (обычно 25)"/>
+                    </StackPanel>
+                </Border>
+            </StackPanel>
+        </ScrollViewer>
+
+        <!-- Buttons -->
+        <StackPanel Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,16,0,0">
+            <Button x:Name="CancelButton" Content="Отмена" Style="{StaticResource GhostButtonStyle}"
+                    MinWidth="90" Click="OnCancelClick"/>
+            <Button x:Name="SaveButton" Content="Сохранить и переподключить" Style="{StaticResource PrimaryButtonStyle}"
+                    MinWidth="200" Margin="8,0,0,0" Click="OnSaveClick"/>
+        </StackPanel>
+    </Grid>
+</Window>

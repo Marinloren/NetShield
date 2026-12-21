@@ -4,6 +4,7 @@
         Title="Создание конфига AmneziaWG"
         Height="620" Width="680" MinHeight="500" MinWidth="560"
         WindowStartupLocation="CenterOwner"
+        Icon="/Assets/app-icon.ico"
         Background="{StaticResource WindowBgBrush}"
         Foreground="{StaticResource TextPrimaryBrush}"
         FontFamily="Segoe UI"

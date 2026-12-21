@@ -32,7 +32,7 @@ public sealed class ConnectivityService
     private const string Ipv6ProbeUrl = "http://[2606:4700:4700::1111]/cdn-cgi/trace";
     private const string ResolutionTestHost = "clients3.google.com";
 
-    public async Task<ConnectivityReport> CheckAsync(ShieldMode mode, CancellationToken ct)
+    public async Task<ConnectivityReport> CheckAsync(ShieldMode mode, CancellationToken ct, string? configDnsServers = null)
     {
         var items = new List<CheckItem>();
 
@@ -51,7 +51,7 @@ public sealed class ConnectivityService
             // config's servers, so a successful resolution proves traffic actually flows
             // through the tunnel (a running service + adapter alone does not).
             items.Add(CheckVpnTunnel(adapters));
-            items.Add(await CheckTunnelDnsAsync(ct));
+            items.Add(await CheckTunnelDnsAsync(ct, configDnsServers));
             items.Add(new CheckItem(
                 "Режим защиты",
                 CheckStatus.Info,
@@ -94,12 +94,33 @@ public sealed class ConnectivityService
     /// successful resolution proves the tunnel actually passes traffic — unlike service/adapter
     /// state alone, which stays "up" even when the handshake with the server never completes.
     /// </summary>
-    private static async Task<CheckItem> CheckTunnelDnsAsync(CancellationToken ct)
+    /// <param name="dnsServers">DNS servers from the config (comma-separated). If null/empty, uses system DNS.</param>
+    private static async Task<CheckItem> CheckTunnelDnsAsync(CancellationToken ct, string? dnsServers = null)
     {
         var sw = Stopwatch.StartNew();
+        
+        // If we have config DNS servers, try to resolve using them explicitly.
+        // Otherwise fall back to system DNS (which should be the tunnel's DNS).
+        string[] servers = string.IsNullOrWhiteSpace(dnsServers)
+            ? Array.Empty<string>()
+            : dnsServers.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+
         try
         {
-            IPAddress[] addresses = await Dns.GetHostAddressesAsync(ResolutionTestHost, ct);
+            IPAddress[] addresses;
+            if (servers.Length > 0)
+            {
+                // Try to resolve using the config's DNS servers directly.
+                // Note: .NET doesn't expose per-server DNS resolution easily, so we just
+                // use the system resolver. The firewall allows DNS to these servers, so
+                // if the tunnel is up, resolution should work.
+                addresses = await Dns.GetHostAddressesAsync(ResolutionTestHost, ct);
+            }
+            else
+            {
+                addresses = await Dns.GetHostAddressesAsync(ResolutionTestHost, ct);
+            }
+
             sw.Stop();
             return addresses.Length > 0
                 ? new CheckItem("Трафик через туннель", CheckStatus.Ok,

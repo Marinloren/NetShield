@@ -2,9 +2,10 @@
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:sys="clr-namespace:System;assembly=System.Runtime"
-        Title="NetShield 0.9 — подключение AmneziaWG"
+        Title="NetShield 1.1 — подключение AmneziaWG"
         Height="780" Width="1040" MinHeight="660" MinWidth="900"
         WindowStartupLocation="CenterScreen"
+        Icon="/Assets/app-icon.ico"
         Background="{StaticResource WindowBgBrush}"
         Foreground="{StaticResource TextPrimaryBrush}"
         FontFamily="Segoe UI"
@@ -177,9 +178,16 @@
                             <TextBlock Text="ПРОВЕРКИ" Style="{StaticResource KickerStyle}"/>
                             <TextBlock Text="Автопроверка" Style="{StaticResource CardTitleStyle}" Margin="0,2,0,0"/>
                         </StackPanel>
-                        <Button x:Name="RecheckButton" DockPanel.Dock="Right" Content="Проверить снова"
-                                VerticalAlignment="Center" Click="OnRecheckClick"
-                                ToolTip="Перепроверить конфигурацию и состояние интернета прямо сейчас."/>
+                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                            <Button x:Name="TunnelSettingsButton" Content="Настроить"
+                                    VerticalAlignment="Center" Padding="10,5" FontSize="11.5"
+                                    Click="OnTunnelSettingsClick"
+                                    ToolTip="Изменить endpoint, порт, MTU, DNS или keepalive текущего туннеля."/>
+                            <Button x:Name="RecheckButton" Content="Проверить снова"
+                                    VerticalAlignment="Center" Margin="6,0,0,0"
+                                    Click="OnRecheckClick"
+                                    ToolTip="Перепроверить конфигурацию и состояние интернета прямо сейчас."/>
+                        </StackPanel>
                     </DockPanel>
 
                     <StackPanel Grid.Row="1" Margin="0,12,0,0">
@@ -249,7 +257,7 @@
                              IsIndeterminate="True" Visibility="Collapsed"/>
                 <TextBlock x:Name="FooterText" Text="Готово" Style="{StaticResource HintTextStyle}" Margin="0,5,0,0"/>
             </StackPanel>
-            <TextBlock Grid.Column="1" Text="NetShield 0.9 · AmneziaWG · net10.0-windows"
+            <TextBlock Grid.Column="1" Text="NetShield 1.1 · AmneziaWG · net10.0-windows"
                        Style="{StaticResource HintTextStyle}" VerticalAlignment="Bottom"/>
         </Grid>
     </Grid>
