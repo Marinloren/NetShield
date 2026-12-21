@@ -46,14 +46,17 @@ public sealed class ConnectivityService
 
         if (mode == ShieldMode.Protected)
         {
-            // With the VPN up, direct probes are blocked by the firewall by design.
-            // Report the tunnel status instead of failing DNS/HTTP checks.
+            // With the VPN up, direct HTTP probes are blocked by the firewall by design.
+            // Report the tunnel status, plus a DNS probe: the firewall allows DNS to the
+            // config's servers, so a successful resolution proves traffic actually flows
+            // through the tunnel (a running service + adapter alone does not).
             items.Add(CheckVpnTunnel(adapters));
+            items.Add(await CheckTunnelDnsAsync(ct));
             items.Add(new CheckItem(
                 "Режим защиты",
                 CheckStatus.Info,
                 "VPN активен — прямой выход наружу заблокирован файрволом (это нормально)",
-                "Прямые пробы при активном VPN не выполняются: трафик идёт через туннель AmneziaWG."));
+                "Прямые HTTP-пробы при активном VPN не выполняются: трафик идёт через туннель AmneziaWG."));
             return new ConnectivityReport(DateTimeOffset.UtcNow, items);
         }
 
@@ -83,6 +86,36 @@ public sealed class ConnectivityService
 
         return new CheckItem("VPN", CheckStatus.Ok, $"работает · {tunnel.Name} ({tunnel.Description})",
             "Адаптер туннеля AmneziaWG активен — трафик идёт через VPN.");
+    }
+
+    /// <summary>
+    /// Probes real traffic through the tunnel via DNS. While the VPN is up the firewall allows
+    /// DNS (UDP/TCP 53) to the config's servers, and the tunnel adapter carries that DNS, so a
+    /// successful resolution proves the tunnel actually passes traffic — unlike service/adapter
+    /// state alone, which stays "up" even when the handshake with the server never completes.
+    /// </summary>
+    private static async Task<CheckItem> CheckTunnelDnsAsync(CancellationToken ct)
+    {
+        var sw = Stopwatch.StartNew();
+        try
+        {
+            IPAddress[] addresses = await Dns.GetHostAddressesAsync(ResolutionTestHost, ct);
+            sw.Stop();
+            return addresses.Length > 0
+                ? new CheckItem("Трафик через туннель", CheckStatus.Ok,
+                    $"DNS отвечает · {ResolutionTestHost} → {addresses[0]} ({sw.ElapsedMilliseconds} мс)",
+                    "Домен разрешился через DNS туннеля — трафик реально проходит через AmneziaWG.")
+                : new CheckItem("Трафик через туннель", CheckStatus.Warning, "DNS не вернул адреса",
+                    "Туннель поднят, но DNS не отвечает — возможен обрыв связи с сервером.");
+        }
+        catch (Exception ex)
+        {
+            sw.Stop();
+            return new CheckItem("Трафик через туннель", CheckStatus.Warning,
+                $"DNS не отвечает ({ex.GetType().Name})",
+                "Служба и адаптер работают, но DNS не отвечает — трафик может не идти через туннель. " +
+                "Проверьте сервер/порт конфига или переподключитесь.");
+        }
     }
 
     private static bool IsVpnTunnel(NetworkInterface adapter)

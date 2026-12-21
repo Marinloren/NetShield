@@ -13,7 +13,7 @@ using System.Reflection;
 [assembly: System.Reflection.AssemblyCompanyAttribute("NetShield")]
 [assembly: System.Reflection.AssemblyConfigurationAttribute("Release")]
 [assembly: System.Reflection.AssemblyFileVersionAttribute("0.9.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersionAttribute("0.9.0+a720ce83fa3f7bcda8b2ec11d892b385512d5cdf")]
+[assembly: System.Reflection.AssemblyInformationalVersionAttribute("0.9.0+6334d763582d318b0f06bd2c39038bd3453698ab")]
 [assembly: System.Reflection.AssemblyProductAttribute("NetShield")]
 [assembly: System.Reflection.AssemblyTitleAttribute("NetShield")]
 [assembly: System.Reflection.AssemblyVersionAttribute("0.9.0.0")]
