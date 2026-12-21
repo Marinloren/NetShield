@@ -284,7 +284,36 @@ public partial class MainWindow : Window
                 return;
             }
 
+            // The service started, but the tunnel may still fail to come up (server unreachable,
+            // UDP blocked, stale config). Verify it really works, retry once, and roll the
+            // firewall back when it does not — otherwise the user is left with no internet.
             _currentMode = ShieldMode.Protected;
+            bool up = await WaitForTunnelAsync(TimeSpan.FromSeconds(10));
+            if (!up)
+            {
+                AppendLog("Туннель не поднялся с первой попытки — повторяем подключение…", LogLevel.Warning);
+                await _tunnel.DisconnectAsync(AmneziaConfigService.TunnelName, CancellationToken.None);
+                await Task.Delay(1500, CancellationToken.None);
+                started = await _tunnel.ConnectAsync(path, AmneziaConfigService.TunnelName, CancellationToken.None);
+                up = started.Success && await WaitForTunnelAsync(TimeSpan.FromSeconds(12));
+            }
+
+            if (!up)
+            {
+                AppendLog("Не удалось поднять туннель AmneziaWG — откатываем правила файрвола, интернет восстановлен напрямую.", LogLevel.Error);
+                AppendLog("Возможные причины: сервер недоступен, провайдер блокирует UDP, конфиг устарел. " +
+                    "Попробуйте «Сгенерировать конфиг» или выберите другую страну.", LogLevel.Warning);
+                var rollback = _killSwitch
+                    ? await _policyManager.EnableEmergencyLockdownAsync("Туннель не поднялся", Array.Empty<string>(), CancellationToken.None)
+                    : await _policyManager.DisableAtomicAsync(CancellationToken.None);
+                _currentMode = rollback.ActiveMode;
+                UpdateStatusUi();
+                TrayService?.ShowNotification("NetShield: туннель не поднялся",
+                    "Правила файрвола откатаны — интернет работает напрямую. Попробуйте другой конфиг.");
+                await RunConnectivityCheckAsync(announce: false);
+                return;
+            }
+
             AppendLog(started.Message, LogLevel.Success);
             UpdateStatusUi();
             TrayService?.ShowNotification("NetShield подключён", $"AmneziaWG · {config.Endpoint}");
@@ -554,6 +583,28 @@ public partial class MainWindow : Window
     }
 
     // ------------------------------------------------------------------ tunnel state verification
+
+    /// <summary>
+    /// Waits until the tunnel really works: the service is running AND a VPN adapter is Up.
+    /// Polls every 500 ms so a slow handshake does not look like a failure.
+    /// </summary>
+    private async Task<bool> WaitForTunnelAsync(TimeSpan timeout)
+    {
+        var sw = Stopwatch.StartNew();
+        while (sw.Elapsed < timeout)
+        {
+            bool running;
+            try { running = await _tunnel.IsRunningAsync(AmneziaConfigService.TunnelName, CancellationToken.None); }
+            catch { running = false; }
+
+            if (running && ConnectivityService.IsVpnAdapterUp())
+                return true;
+
+            await Task.Delay(500);
+        }
+
+        return false;
+    }
 
     /// <summary>
     /// Periodic check while the window is open (also in the tray): verifies that the tunnel service is

@@ -94,6 +94,23 @@ public sealed class ConnectivityService
             || text.Contains("wintun", StringComparison.OrdinalIgnoreCase);
     }
 
+    /// <summary>
+    /// True when a VPN tunnel adapter (AmneziaWG/WireGuard/Wintun) is currently Up.
+    /// Used to verify that the tunnel really came up after the service was started.
+    /// </summary>
+    public static bool IsVpnAdapterUp()
+    {
+        try
+        {
+            return NetworkInterface.GetAllNetworkInterfaces().Any(a =>
+                a.OperationalStatus == OperationalStatus.Up && IsVpnTunnel(a));
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     private static CheckItem CheckAdapters(NetworkInterface[] adapters)
     {
         if (adapters.Length == 0)

@@ -14,11 +14,11 @@
   "project": {
     "version": "1.0.0",
     "restore": {
-      "projectUniqueName": "D:\\Download\\NetShield-0.7-source\\src\\NetShield.Watchdog\\NetShield.Watchdog.csproj",
+      "projectUniqueName": "D:\\Download\\NetShield-0.9-source\\src\\NetShield.Watchdog\\NetShield.Watchdog.csproj",
       "projectName": "NetShield.Watchdog",
-      "projectPath": "D:\\Download\\NetShield-0.7-source\\src\\NetShield.Watchdog\\NetShield.Watchdog.csproj",
+      "projectPath": "D:\\Download\\NetShield-0.9-source\\src\\NetShield.Watchdog\\NetShield.Watchdog.csproj",
       "packagesPath": "C:\\Users\\darks\\.nuget\\packages\\",
-      "outputPath": "D:\\Download\\NetShield-0.7-source\\src\\NetShield.Watchdog\\obj\\",
+      "outputPath": "D:\\Download\\NetShield-0.9-source\\src\\NetShield.Watchdog\\obj\\",
       "projectStyle": "PackageReference",
       "fallbackFolders": [
         "C:\\Program Files (x86)\\Microsoft Visual Studio\\Shared\\NuGetPackages"

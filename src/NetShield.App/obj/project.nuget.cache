@@ -1,8 +1,8 @@
 {
   "version": 2,
-  "dgSpecHash": "LtcMXygWorE=",
+  "dgSpecHash": "HKUFN+Sucko=",
   "success": true,
-  "projectFilePath": "D:\\Download\\NetShield-0.7-source\\src\\NetShield.App\\NetShield.App.csproj",
+  "projectFilePath": "D:\\Download\\NetShield-0.9-source\\src\\NetShield.App\\NetShield.App.csproj",
   "expectedPackageFiles": [
     "C:\\Users\\darks\\.nuget\\packages\\microsoft.netcore.app.ref\\10.0.15\\microsoft.netcore.app.ref.10.0.15.nupkg.sha512",
     "C:\\Users\\darks\\.nuget\\packages\\microsoft.windowsdesktop.app.ref\\10.0.15\\microsoft.windowsdesktop.app.ref.10.0.15.nupkg.sha512",
