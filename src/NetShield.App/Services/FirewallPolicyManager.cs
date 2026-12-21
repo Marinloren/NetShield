@@ -235,7 +235,8 @@ public sealed class FirewallPolicyManager : IFirewallPolicyManager
 
         if (snapshot.BlockIpv6OutsideTunnel || snapshot.Mode == ShieldMode.EmergencyLockdown)
         {
-            await RunNetshAsync("""advfirewall firewall add rule name="_Block_IPv6_Out" dir=out action=block protocol=any remoteip=2000::/3,fc00::/7,fe80::/10""", ct);
+            // Use the NetShield_ prefix so the rule is removed together with the rest of the batch.
+            await RunNetshAsync($"""advfirewall firewall add rule name="{groupTag}_Block_IPv6_Out" dir=out action=block protocol=any remoteip=2000::/3,fc00::/7,fe80::/10""", ct);
         }
     }
 
