@@ -12,6 +12,7 @@ public sealed class TrayIconService : IDisposable
     private readonly WinForms.NotifyIcon _icon;
     private readonly Icon _protectedIcon;
     private readonly Icon _disabledIcon;
+    private readonly Icon _lockdownIcon;
     private bool _disposed;
 
     /// <summary>Raised when the user clicks "Show" or double-clicks the tray icon.</summary>
@@ -27,6 +28,7 @@ public sealed class TrayIconService : IDisposable
     {
         _protectedIcon = CreateShieldIcon(Color.FromArgb(52, 211, 153));   // green
         _disabledIcon = CreateShieldIcon(Color.FromArgb(148, 163, 184));  // gray
+        _lockdownIcon = CreateShieldIcon(Color.FromArgb(248, 113, 113));  // red (Kill Switch / lockdown)
 
         var menu = new WinForms.ContextMenuStrip();
         var showItem = new WinForms.ToolStripMenuItem("Показать NetShield");
@@ -67,7 +69,12 @@ public sealed class TrayIconService : IDisposable
     /// <summary>Updates the icon and tooltip to reflect the current shield mode.</summary>
     public void UpdateState(ShieldMode mode, bool killSwitch = false)
     {
-        _icon.Icon = mode == ShieldMode.Disabled ? _disabledIcon : _protectedIcon;
+        _icon.Icon = mode switch
+        {
+            ShieldMode.Protected => _protectedIcon,
+            ShieldMode.EmergencyLockdown => _lockdownIcon,
+            _ => _disabledIcon
+        };
         _icon.Text = mode switch
         {
             ShieldMode.Protected => "NetShield — подключено",
@@ -75,7 +82,7 @@ public sealed class TrayIconService : IDisposable
             _ => "NetShield — не подключено"
         };
 
-        ToggleMenuItem.Text = mode == ShieldMode.Disabled ? "Подключиться" : "Отключиться";
+        ToggleMenuItem.Text = mode == ShieldMode.Protected ? "Отключиться" : "Подключиться";
     }
 
     /// <summary>Shows a balloon tip notification.</summary>
@@ -122,5 +129,6 @@ public sealed class TrayIconService : IDisposable
         _icon.Dispose();
         _protectedIcon.Dispose();
         _disabledIcon.Dispose();
+        _lockdownIcon.Dispose();
     }
 }

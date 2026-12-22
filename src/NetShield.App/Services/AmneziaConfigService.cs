@@ -177,6 +177,118 @@ public sealed class AmneziaConfigService
         return config with { Host = host, RawText = string.Join('\n', lines) };
     }
 
+    /// <summary>
+    /// Applies edited tunnel parameters (endpoint host/port, MTU, DNS, keepalive) to an existing
+    /// config. The raw .conf text is patched line by line so keys, obfuscation parameters and
+    /// any other fields (PresharedKey, AllowedIPs, ...) are preserved exactly as they were.
+    /// </summary>
+    public static GeneratedConfig ApplyTunnelSettings(
+        GeneratedConfig config,
+        string host,
+        int port,
+        int mtu,
+        string dnsServers,
+        int keepAliveSeconds)
+    {
+        string endpointValue = host.Contains(':') && !host.StartsWith('[')
+            ? $"[{host}]:{port}"
+            : $"{host}:{port}";
+
+        string[] lines = config.RawText.Replace("\r\n", "\n").Split('\n');
+        var result = new List<string>(lines.Length + 4);
+
+        string section = string.Empty;
+        bool dnsWritten = false, mtuWritten = false, endpointWritten = false, keepAliveWritten = false;
+
+        void FlushSection()
+        {
+            if (section.Equals("Interface", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!dnsWritten) result.Add($"DNS = {dnsServers}");
+                if (!mtuWritten && mtu > 0) result.Add($"MTU = {mtu}");
+            }
+            else if (section.Equals("Peer", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!endpointWritten) result.Add($"Endpoint = {endpointValue}");
+                if (!keepAliveWritten && keepAliveSeconds > 0) result.Add($"PersistentKeepalive = {keepAliveSeconds}");
+            }
+        }
+
+        foreach (string raw in lines)
+        {
+            string line = raw.Trim();
+
+            if (line.StartsWith('[') && line.EndsWith(']'))
+            {
+                FlushSection();
+                section = line[1..^1].Trim();
+                result.Add(raw);
+                continue;
+            }
+
+            if (section.Equals("Interface", StringComparison.OrdinalIgnoreCase))
+            {
+                if (HasKey(line, "DNS"))
+                {
+                    result.Add($"DNS = {dnsServers}");
+                    dnsWritten = true;
+                    continue;
+                }
+
+                if (HasKey(line, "MTU"))
+                {
+                    if (mtu > 0)
+                    {
+                        result.Add($"MTU = {mtu}");
+                        mtuWritten = true;
+                    }
+                    continue;
+                }
+            }
+            else if (section.Equals("Peer", StringComparison.OrdinalIgnoreCase))
+            {
+                if (HasKey(line, "Endpoint"))
+                {
+                    result.Add($"Endpoint = {endpointValue}");
+                    endpointWritten = true;
+                    continue;
+                }
+
+                if (HasKey(line, "PersistentKeepalive"))
+                {
+                    if (keepAliveSeconds > 0)
+                    {
+                        result.Add($"PersistentKeepalive = {keepAliveSeconds}");
+                        keepAliveWritten = true;
+                    }
+                    continue;
+                }
+            }
+
+            result.Add(raw);
+        }
+
+        FlushSection();
+
+        string rawText = string.Join("\n", result).TrimEnd() + "\n";
+        return config with
+        {
+            Host = host,
+            Port = port,
+            Mtu = mtu,
+            DnsServers = dnsServers,
+            KeepAliveSeconds = keepAliveSeconds,
+            RawText = rawText
+        };
+    }
+
+    private static bool HasKey(string line, string key)
+    {
+        if (line.Length == 0 || line.StartsWith('#') || line.StartsWith(';')) return false;
+        int eq = line.IndexOf('=');
+        return eq > 0 && line[..eq].Trim().Equals(key, StringComparison.OrdinalIgnoreCase);
+    }
+
     /// <summary>Static + DNS validation of a generated config. The DNS lookup runs in parallel with the static checks.</summary>
     public async Task<IReadOnlyList<CheckItem>> ValidateAsync(GeneratedConfig? config, CancellationToken ct)
     {

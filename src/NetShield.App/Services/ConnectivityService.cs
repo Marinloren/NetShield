@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
+using System.Text;
 using NetShield.Models;
 
 namespace NetShield.Services;
@@ -98,29 +99,33 @@ public sealed class ConnectivityService
     private static async Task<CheckItem> CheckTunnelDnsAsync(CancellationToken ct, string? dnsServers = null)
     {
         var sw = Stopwatch.StartNew();
-        
-        // If we have config DNS servers, try to resolve using them explicitly.
-        // Otherwise fall back to system DNS (which should be the tunnel's DNS).
-        string[] servers = string.IsNullOrWhiteSpace(dnsServers)
-            ? Array.Empty<string>()
-            : dnsServers.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        string[] servers = SplitServers(dnsServers);
+
+        if (servers.Length > 0)
+        {
+            // Probe the config's DNS servers directly over UDP: the request is routed through
+            // the tunnel, so a real answer proves that traffic actually flows through AmneziaWG.
+            foreach (string server in servers)
+            {
+                if (await ProbeDnsAsync(server, ResolutionTestHost, TimeSpan.FromSeconds(2), ct))
+                {
+                    sw.Stop();
+                    return new CheckItem("Трафик через туннель", CheckStatus.Ok,
+                        $"DNS {server} отвечает · {ResolutionTestHost} ({sw.ElapsedMilliseconds} мс)",
+                        "DNS-сервер из конфига ответил через туннель — трафик реально проходит через AmneziaWG.");
+                }
+            }
+
+            sw.Stop();
+            return new CheckItem("Трафик через туннель", CheckStatus.Warning,
+                $"DNS-серверы конфига не отвечают ({string.Join(", ", servers)})",
+                "Служба и адаптер работают, но DNS через туннель не отвечает — трафик может не идти через туннель. " +
+                "Проверьте сервер/порт конфига или переподключитесь.");
+        }
 
         try
         {
-            IPAddress[] addresses;
-            if (servers.Length > 0)
-            {
-                // Try to resolve using the config's DNS servers directly.
-                // Note: .NET doesn't expose per-server DNS resolution easily, so we just
-                // use the system resolver. The firewall allows DNS to these servers, so
-                // if the tunnel is up, resolution should work.
-                addresses = await Dns.GetHostAddressesAsync(ResolutionTestHost, ct);
-            }
-            else
-            {
-                addresses = await Dns.GetHostAddressesAsync(ResolutionTestHost, ct);
-            }
-
+            IPAddress[] addresses = await Dns.GetHostAddressesAsync(ResolutionTestHost, ct);
             sw.Stop();
             return addresses.Length > 0
                 ? new CheckItem("Трафик через туннель", CheckStatus.Ok,
@@ -139,13 +144,126 @@ public sealed class ConnectivityService
         }
     }
 
-    private static bool IsVpnTunnel(NetworkInterface adapter)
+    private static string[] SplitServers(string? dnsServers) =>
+        string.IsNullOrWhiteSpace(dnsServers)
+            ? Array.Empty<string>()
+            : dnsServers.Split([',', ';'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+
+    /// <summary>
+    /// Sends a plain UDP DNS query for an A record to the given server and checks that a valid
+    /// response comes back. Used as a real traffic probe through the tunnel.
+    /// </summary>
+    public static async Task<bool> ProbeDnsAsync(string server, string host, TimeSpan timeout, CancellationToken ct)
+    {
+        if (!IPAddress.TryParse(server.Trim(), out IPAddress? address)) return false;
+
+        try
+        {
+            using var udp = new UdpClient(address.AddressFamily);
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(timeout);
+
+            ushort id = (ushort)Random.Shared.Next(1, 65535);
+            byte[] query = BuildDnsQuery(id, host);
+            await udp.SendAsync(query, new IPEndPoint(address, 53), cts.Token);
+
+            UdpReceiveResult result = await udp.ReceiveAsync(cts.Token);
+            byte[] response = result.Buffer;
+            if (response.Length < 12) return false;
+
+            ushort responseId = (ushort)((response[0] << 8) | response[1]);
+            if (responseId != id) return false;
+            if ((response[2] & 0x80) == 0) return false; // QR flag: must be a response
+
+            int rcode = response[3] & 0x0F;
+            return rcode != 2; // anything except SERVFAIL means the server actually answered
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Checks whether traffic really flows through the tunnel: tries the config's DNS servers
+    /// directly, falling back to the system resolver when no servers are configured.
+    /// </summary>
+    public static async Task<bool> ProbeTunnelTrafficAsync(string[] dnsServers, CancellationToken ct)
+    {
+        if (dnsServers.Length > 0)
+        {
+            foreach (string server in dnsServers.Take(2))
+            {
+                if (await ProbeDnsAsync(server, ResolutionTestHost, TimeSpan.FromMilliseconds(1500), ct))
+                    return true;
+            }
+
+            return false;
+        }
+
+        try
+        {
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(TimeSpan.FromSeconds(3));
+            IPAddress[] addresses = await Dns.GetHostAddressesAsync(ResolutionTestHost, cts.Token);
+            return addresses.Length > 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static byte[] BuildDnsQuery(ushort id, string host)
+    {
+        using var stream = new MemoryStream();
+        void WriteU16(int value)
+        {
+            stream.WriteByte((byte)(value >> 8));
+            stream.WriteByte((byte)value);
+        }
+
+        WriteU16(id);
+        WriteU16(0x0100); // standard query, recursion desired
+        WriteU16(1);      // QDCOUNT
+        WriteU16(0);      // ANCOUNT
+        WriteU16(0);      // NSCOUNT
+        WriteU16(0);      // ARCOUNT
+
+        foreach (string label in host.Split('.', StringSplitOptions.RemoveEmptyEntries))
+        {
+            byte[] bytes = Encoding.ASCII.GetBytes(label);
+            stream.WriteByte((byte)bytes.Length);
+            stream.Write(bytes, 0, bytes.Length);
+        }
+
+        stream.WriteByte(0);
+        WriteU16(1); // QTYPE A
+        WriteU16(1); // QCLASS IN
+        return stream.ToArray();
+    }
+
+    public static bool IsVpnTunnel(NetworkInterface adapter)
     {
         string text = $"{adapter.Name} {adapter.Description}";
         return text.Contains("amnezia", StringComparison.OrdinalIgnoreCase)
             || text.Contains("wireguard", StringComparison.OrdinalIgnoreCase)
             || text.Contains("netshield", StringComparison.OrdinalIgnoreCase)
             || text.Contains("wintun", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>Name (alias) of the active VPN tunnel adapter, or null when it is not up.</summary>
+    public static string? FindVpnAdapterName()
+    {
+        try
+        {
+            return NetworkInterface.GetAllNetworkInterfaces()
+                .FirstOrDefault(a => a.OperationalStatus == OperationalStatus.Up && IsVpnTunnel(a))?.Name;
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     /// <summary>

@@ -1,4 +1,7 @@
-﻿using System.Diagnostics;
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -45,10 +48,38 @@ public interface IFirewallPolicyManager
     Task<int> CleanupOrphanedRulesAsync(CancellationToken ct);
 }
 
+/// <summary>
+/// Manages NetShield firewall rules through the Windows Firewall COM API (HNetCfg.FwPolicy2).
+/// This is language-independent (unlike parsing netsh output), fast (no process per rule)
+/// and lets rules be created/removed atomically by name.
+///
+/// Protection model:
+///  - Protected: allow the VPN endpoint and the config DNS servers, block DNS/DoT on the
+///    physical adapters (so lookups cannot leak outside the tunnel) and optionally block IPv6.
+///    The firewall does NOT block all outbound traffic: a Windows Firewall "block" rule always
+///    wins over an "allow" rule, so a "block all" batch would also kill the VPN tunnel itself.
+///  - EmergencyLockdown (Kill Switch): block all outbound traffic. Used only while the tunnel
+///    is NOT running; before starting the tunnel the mode is switched to Protected, which
+///    removes the block-all rule.
+/// </summary>
 public sealed class FirewallPolicyManager : IFirewallPolicyManager
 {
     private const string MutexName = @"Global\NetShield.Firewall.Mutex";
     private const string RulePrefix = "NetShield_";
+    private const int MutexTimeoutMs = 8000;
+
+    // HNetCfg.FwPolicy2 / HNetCfg.FwRule COM class ids.
+    private static readonly Guid PolicyClsid = new("E2B3C97F-6AE1-41AC-817A-F6F92166D7DD");
+    private static readonly Guid RuleClsid = new("2C5BC43E-3369-4C33-AB0C-BE9469677AF4");
+
+    private const int DirectionOut = 2;
+    private const int ActionBlock = 0;
+    private const int ActionAllow = 1;
+    private const int ProtocolTcp = 6;
+    private const int ProtocolUdp = 17;
+    private const int ProtocolAny = 256;
+    private const int ProfilesAll = 0x7FFFFFFF;
+
     private static readonly string StateDir = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
         "NetShield");
@@ -57,104 +88,177 @@ public sealed class FirewallPolicyManager : IFirewallPolicyManager
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
 
     /// <summary>
-    /// Removes all NetShield firewall rules and the orphaned IPv6 rule from previous runs.
-    /// Called at startup to prevent accumulation of stale rules.
+    /// Removes all NetShield firewall rules left over from previous runs (old batches, lockdowns,
+    /// rollbacks and the legacy IPv6 rule). Called at startup to prevent accumulation of stale rules.
     /// </summary>
-    public async Task<int> CleanupOrphanedRulesAsync(CancellationToken ct)
+    public Task<int> CleanupOrphanedRulesAsync(CancellationToken ct) => Task.Run(() =>
     {
-        using var mutex = AcquireMutex();
-        int removed = 0;
+        using MutexLease? lease = AcquireMutex();
+        if (lease is null) return 0;
 
         try
         {
-            // Remove all NetShield_ prefixed rules (old batches, lockdowns, rollbacks).
-            removed += await RemoveRulesByPrefixAsync(RulePrefix, exceptTag: null, ct);
+            object rules = OpenRules();
+            int removed = RemoveRulesByPrefix(rules, RulePrefix, exceptTag: null);
 
-            // Remove the orphaned _Block_IPv6_Out rule (created without the NetShield_ prefix in older versions).
-            string output = await RunNetshAsync("advfirewall firewall show rule name=all", ct);
-            var ipv6Orphans = output.Split('\n')
-                .Select(l => l.Trim())
-                .Where(l => l.StartsWith("Rule Name:", StringComparison.OrdinalIgnoreCase))
-                .Select(l => l["Rule Name:".Length..].Trim())
-                .Where(n => n.Equals("_Block_IPv6_Out", StringComparison.OrdinalIgnoreCase))
-                .Distinct()
-                .ToList();
-
-            foreach (string name in ipv6Orphans)
+            // Remove the orphaned _Block_IPv6_Out rule created without the prefix in older versions.
+            dynamic comRules = rules;
+            foreach (string name in ListRuleNames(rules))
             {
-                try
+                if (string.Equals(name, "_Block_IPv6_Out", StringComparison.OrdinalIgnoreCase))
                 {
-                    await RunNetshAsync($"advfirewall firewall delete rule name=\"{name}\"", ct);
-                    removed++;
+                    try { comRules.Remove(name); removed++; } catch { /* best effort */ }
                 }
-                catch { /* best effort */ }
             }
 
             return removed;
         }
         catch
         {
-            return removed; // best effort
+            return 0; // best effort
         }
+    }, ct);
+
+    public Task<PolicyApplyResult> ApplyAtomicAsync(PolicySnapshot snapshot, CancellationToken ct) => Task.Run(() =>
+    {
+        using MutexLease? lease = AcquireMutex();
+        if (lease is null)
+            return new PolicyApplyResult(false, snapshot.Mode, null, "Таймаут ожидания блокировки FirewallPolicyManager.");
+
+        return ApplyAtomicCore(snapshot);
+    }, ct);
+
+    public Task<PolicyApplyResult> EnableEmergencyLockdownAsync(
+        string reason,
+        IReadOnlyList<string> allowedRemoteIps,
+        CancellationToken ct) =>
+        Task.Run(() =>
+        {
+            using MutexLease? lease = AcquireMutex();
+            if (lease is null)
+                return new PolicyApplyResult(false, ShieldMode.Disabled, null, "Таймаут ожидания блокировки FirewallPolicyManager.");
+
+            return EnableEmergencyLockdownCore(reason, allowedRemoteIps);
+        }, ct);
+
+    public Task<PolicyApplyResult> DisableAtomicAsync(CancellationToken ct) => Task.Run(() =>
+    {
+        using MutexLease? lease = AcquireMutex();
+        if (lease is null)
+            return new PolicyApplyResult(false, ShieldMode.Disabled, null, "Таймаут ожидания блокировки FirewallPolicyManager.");
+
+        return DisableAtomicCore();
+    }, ct);
+
+    public Task<PolicyAuditReport> AuditAndRepairAsync(CancellationToken ct) => Task.Run(() =>
+    {
+        using MutexLease? lease = AcquireMutex();
+        if (lease is null)
+            return new PolicyAuditReport(false, false, false, ["Таймаут ожидания блокировки FirewallPolicyManager."]);
+
+        var issues = new List<string>();
+        PolicySnapshot? snapshot = LoadPersistedSnapshot();
+        bool stateValid = snapshot is not null && VerifySignature(snapshot);
+
+        if (!stateValid)
+        {
+            issues.Add("Файл состояния отсутствует или повреждён.");
+            return new PolicyAuditReport(true, false, true, issues);
+        }
+
+        List<string> ruleNames = ListRuleNames(OpenRules());
+        HashSet<string> names = new(ruleNames, StringComparer.OrdinalIgnoreCase);
+
+        bool rulesMatch = snapshot!.Mode switch
+        {
+            ShieldMode.Disabled => !names.Any(n => n.StartsWith(RulePrefix, StringComparison.OrdinalIgnoreCase)),
+            ShieldMode.Protected => names.Any(n => n.StartsWith($"{RulePrefix}Batch_{snapshot.BatchId:N}", StringComparison.OrdinalIgnoreCase)),
+            ShieldMode.EmergencyLockdown => names.Any(n => n.StartsWith($"{RulePrefix}Lockdown_", StringComparison.OrdinalIgnoreCase)),
+            _ => false
+        };
+
+        if (!rulesMatch)
+        {
+            issues.Add("Фактические правила не совпадают со снапшотом — выполняется восстановление.");
+            PolicyApplyResult repair = snapshot.Mode switch
+            {
+                ShieldMode.EmergencyLockdown => EnableEmergencyLockdownCore("AuditRepair", snapshot.AllowedRemoteIps),
+                ShieldMode.Disabled => DisableAtomicCore(),
+                _ => ApplyAtomicCore(snapshot)
+            };
+
+            return new PolicyAuditReport(repair.Success, true, repair.Success,
+                repair.Success ? Array.Empty<string>() : issues.Append(repair.Message).ToArray());
+        }
+
+        return new PolicyAuditReport(true, true, true, Array.Empty<string>());
+    }, ct);
+
+    public PolicySnapshot? LoadPersistedSnapshot() => ReadSnapshot();
+
+    private static PolicySnapshot? ReadSnapshot()
+    {
+        if (!File.Exists(StateFilePath)) return null;
+        try
+        {
+            return JsonSerializer.Deserialize<PolicySnapshot>(File.ReadAllText(StateFilePath, Encoding.UTF8), JsonOptions);
+        }
+        catch { return null; }
     }
 
-    public async Task<PolicyApplyResult> ApplyAtomicAsync(PolicySnapshot snapshot, CancellationToken ct)
+    // ------------------------------------------------------------------ core operations
+
+    private static PolicyApplyResult ApplyAtomicCore(PolicySnapshot snapshot)
     {
-        using var mutex = AcquireMutex();
-        PolicySnapshot? previous = LoadPersistedSnapshot();
+        PolicySnapshot? previous = ReadSnapshot();
         string batchTag = $"{RulePrefix}Batch_{snapshot.BatchId:N}";
 
         try
         {
-            await StageRulesAsync(batchTag, snapshot, ct);
-            await VerifyBatchRulesAsync(batchTag, ct);
+            object rules = OpenRules();
+            StageRules(rules, batchTag, snapshot);
+            VerifyBatchRules(rules, batchTag, snapshot.Mode);
 
-            await RemoveRulesByPrefixAsync($"{RulePrefix}Batch_", exceptTag: batchTag, ct);
-            await RemoveRulesByPrefixAsync($"{RulePrefix}Lockdown_", exceptTag: null, ct);
+            RemoveRulesByPrefix(rules, $"{RulePrefix}Batch_", exceptTag: batchTag);
+            RemoveRulesByPrefix(rules, $"{RulePrefix}Lockdown_", exceptTag: null);
 
             PolicySnapshot signed = SignSnapshot(snapshot);
             PersistSnapshot(signed);
-            return new PolicyApplyResult(true, signed.Mode, signed.BatchId, "Политика применена атомарно.");
+            return new PolicyApplyResult(true, signed.Mode, signed.BatchId,
+                signed.Mode == ShieldMode.Protected
+                    ? "Политика защиты применена."
+                    : "Политика применена.");
         }
         catch (Exception ex)
         {
-            await SafeRemoveTagAsync(batchTag);
+            // Do not fall back to a full lockdown here: a failed rule update must never
+            // leave the computer without internet. Clean up the partial batch and report the error.
+            try { RemoveRulesByPrefix(OpenRules(), batchTag, exceptTag: null); } catch { /* best effort */ }
 
             if (previous is not null && previous.Mode != ShieldMode.Disabled)
             {
                 try
                 {
                     string fallbackTag = $"{RulePrefix}Rollback_{previous.BatchId:N}";
-                    await StageRulesAsync(fallbackTag, previous, CancellationToken.None);
+                    StageRules(OpenRules(), fallbackTag, previous);
                     return new PolicyApplyResult(false, previous.Mode, previous.BatchId,
-                        $"Ошибка применения, выполнен откат: {ex.Message}");
+                        $"Ошибка применения, восстановлена предыдущая политика: {ex.Message}");
                 }
-                catch { /* fall through to emergency lockdown */ }
+                catch { /* report the original error below */ }
             }
 
-            return await EnableEmergencyLockdownCoreAsync(
-                $"RollbackFailed: {ex.Message}",
-                snapshot.AllowedRemoteIps,
-                CancellationToken.None);
+            return new PolicyApplyResult(false, previous?.Mode ?? ShieldMode.Disabled, previous?.BatchId,
+                $"Не удалось применить правила файрвола: {ex.Message}");
         }
     }
 
-    public async Task<PolicyApplyResult> EnableEmergencyLockdownAsync(
-        string reason,
-        IReadOnlyList<string> allowedRemoteIps,
-        CancellationToken ct)
+    private static PolicyApplyResult DisableAtomicCore()
     {
-        using var mutex = AcquireMutex();
-        return await EnableEmergencyLockdownCoreAsync(reason, allowedRemoteIps, ct);
-    }
-
-    public async Task<PolicyApplyResult> DisableAtomicAsync(CancellationToken ct)
-    {
-        using var mutex = AcquireMutex();
         try
         {
-            await RemoveRulesByPrefixAsync(RulePrefix, exceptTag: null, ct);
-            var disabled = SignSnapshot(new PolicySnapshot(
+            RemoveRulesByPrefix(OpenRules(), RulePrefix, exceptTag: null);
+
+            PolicySnapshot disabled = SignSnapshot(new PolicySnapshot(
                 Guid.NewGuid(),
                 DateTimeOffset.UtcNow,
                 ShieldMode.Disabled,
@@ -168,166 +272,163 @@ public sealed class FirewallPolicyManager : IFirewallPolicyManager
         }
         catch (Exception ex)
         {
-            return new PolicyApplyResult(false, ShieldMode.EmergencyLockdown, null,
-                $"Не удалось чисто снять правила: {ex.Message}");
+            return new PolicyApplyResult(false, ShieldMode.Disabled, null,
+                $"Не удалось снять правила: {ex.Message}");
         }
     }
 
-    public async Task<PolicyAuditReport> AuditAndRepairAsync(CancellationToken ct)
+    private static PolicyApplyResult EnableEmergencyLockdownCore(string reason, IReadOnlyList<string> allowedRemoteIps)
     {
-        using var mutex = AcquireMutex();
-        var issues = new List<string>();
-        PolicySnapshot? snapshot = LoadPersistedSnapshot();
-        bool stateValid = snapshot is not null && VerifySignature(snapshot);
-
-        if (!stateValid)
-        {
-            issues.Add("Файл состояния отсутствует или повреждён.");
-            return new PolicyAuditReport(true, false, true, issues);
-        }
-
-        string existingRules = await RunNetshAsync("advfirewall firewall show rule name=all", ct);
-        bool rulesMatch = snapshot!.Mode switch
-        {
-            ShieldMode.Disabled => !existingRules.Contains(RulePrefix, StringComparison.OrdinalIgnoreCase),
-            ShieldMode.Protected => existingRules.Contains($"{RulePrefix}Batch_{snapshot.BatchId:N}", StringComparison.OrdinalIgnoreCase),
-            ShieldMode.EmergencyLockdown => existingRules.Contains($"{RulePrefix}Lockdown_", StringComparison.OrdinalIgnoreCase),
-            _ => false
-        };
-
-        if (!rulesMatch)
-        {
-            issues.Add("Фактические правила не совпадают со снапшотом — выполняется восстановление.");
-            var repair = snapshot.Mode == ShieldMode.EmergencyLockdown
-                ? await EnableEmergencyLockdownCoreAsync("AuditRepair", snapshot.AllowedRemoteIps, ct)
-                : await ApplyAtomicAsync(snapshot, ct);
-            return new PolicyAuditReport(repair.Success, true, repair.Success,
-                repair.Success ? Array.Empty<string>() : issues.Append(repair.Message).ToArray());
-        }
-
-        return new PolicyAuditReport(true, true, true, Array.Empty<string>());
-    }
-
-    public PolicySnapshot? LoadPersistedSnapshot()
-    {
-        if (!File.Exists(StateFilePath)) return null;
         try
         {
-            return JsonSerializer.Deserialize<PolicySnapshot>(File.ReadAllText(StateFilePath, Encoding.UTF8), JsonOptions);
+            string tag = $"{RulePrefix}Lockdown_{DateTimeOffset.UtcNow:yyyyMMddHHmmssfff}";
+            var snapshot = new PolicySnapshot(
+                Guid.NewGuid(),
+                DateTimeOffset.UtcNow,
+                ShieldMode.EmergencyLockdown,
+                null,
+                allowedRemoteIps,
+                Array.Empty<string>(),
+                true,
+                string.Empty);
+
+            object rules = OpenRules();
+            RemoveRulesByPrefix(rules, RulePrefix, exceptTag: null);
+            StageRules(rules, tag, snapshot);
+            VerifyBatchRules(rules, tag, ShieldMode.EmergencyLockdown);
+
+            PolicySnapshot signed = SignSnapshot(snapshot);
+            PersistSnapshot(signed);
+            return new PolicyApplyResult(true, ShieldMode.EmergencyLockdown, signed.BatchId,
+                $"Аварийная блокировка активна ({reason}).");
         }
-        catch { return null; }
+        catch (Exception ex)
+        {
+            return new PolicyApplyResult(false, ShieldMode.Disabled, null,
+                $"Не удалось включить аварийную блокировку: {ex.Message}");
+        }
     }
 
-    private async Task<PolicyApplyResult> EnableEmergencyLockdownCoreAsync(
-        string reason,
-        IReadOnlyList<string> allowedRemoteIps,
-        CancellationToken ct)
+    // ------------------------------------------------------------------ rule staging
+
+    private static void StageRules(object rules, string groupTag, PolicySnapshot snapshot)
     {
-        string tag = $"{RulePrefix}Lockdown_{DateTimeOffset.UtcNow:yyyyMMddHHmmss}";
-        var snapshot = new PolicySnapshot(
-            Guid.NewGuid(),
-            DateTimeOffset.UtcNow,
-            ShieldMode.EmergencyLockdown,
-            null,
-            allowedRemoteIps,
-            Array.Empty<string>(),
-            true,
-            string.Empty);
+        if (snapshot.Mode == ShieldMode.EmergencyLockdown)
+        {
+            // Kill Switch: block everything outbound. Block rules win over allow rules in
+            // Windows Firewall, so no allow rules are added in this mode.
+            AddRule(rules, $"{groupTag}_Block_All_Out", DirectionOut, ActionBlock, ProtocolAny, "*");
+            return;
+        }
 
-        await RemoveRulesByPrefixAsync(RulePrefix, exceptTag: null, ct);
-        await StageRulesAsync(tag, snapshot, ct);
-        await VerifyBatchRulesAsync(tag, ct);
-
-        PolicySnapshot signed = SignSnapshot(snapshot);
-        PersistSnapshot(signed);
-        return new PolicyApplyResult(true, ShieldMode.EmergencyLockdown, signed.BatchId,
-            $"Аварийная блокировка активна ({reason}).");
-    }
-
-    private static async Task StageRulesAsync(string groupTag, PolicySnapshot snapshot, CancellationToken ct)
-    {
-        await AddRuleAsync($"{groupTag}_Allow_Loopback_v4", "out", "allow", "any", "127.0.0.1", null, ct);
+        // Protected (and any non-lockdown policy): explicit allows plus targeted blocks.
+        AddRule(rules, $"{groupTag}_Allow_Loopback", DirectionOut, ActionAllow, ProtocolAny, "127.0.0.0/8,::1");
 
         foreach (string ip in snapshot.AllowedRemoteIps.Where(s => !string.IsNullOrWhiteSpace(s)))
         {
-            await AddRuleAsync($"{groupTag}_Allow_Endpoint_{ip.GetHashCode():X}", "out", "allow", "any", ip, null, ct);
-        }
-
-        // Allow UDP traffic to the VPN server port (e.g. AmneziaWG 51820).
-        if (snapshot.VpnPort is > 0 and <= 65535)
-        {
-            foreach (string ip in snapshot.AllowedRemoteIps.Where(s => !string.IsNullOrWhiteSpace(s)))
+            string? port = snapshot.VpnPort is > 0 and <= 65535 ? snapshot.VpnPort.Value.ToString() : null;
+            AddRule(rules, $"{groupTag}_Allow_Endpoint_{RuleToken(ip)}", DirectionOut, ActionAllow,
+                ProtocolUdp, ip.Trim(), port);
+            if (port is not null)
             {
-                await AddRuleAsync($"{groupTag}_Allow_Vpn_Udp_{ip.GetHashCode():X}_{snapshot.VpnPort}", "out", "allow", "udp", ip, snapshot.VpnPort.Value.ToString(), ct);
+                // Some providers also pass the handshake over TCP; keep the port open for it too.
+                AddRule(rules, $"{groupTag}_Allow_Endpoint_Tcp_{RuleToken(ip)}", DirectionOut, ActionAllow,
+                    ProtocolTcp, ip.Trim(), port);
             }
         }
+
+        // DHCP client (renew the lease on the physical adapter while the VPN is up).
+        AddRule(rules, $"{groupTag}_Allow_Dhcp", DirectionOut, ActionAllow, ProtocolUdp, "*", "67", localPorts: "68");
 
         if (snapshot.Mode == ShieldMode.Protected)
         {
             foreach (string dns in snapshot.AllowedDnsServers.Where(s => !string.IsNullOrWhiteSpace(s)))
             {
-                await AddRuleAsync($"{groupTag}_Allow_Dns_Udp_{dns.GetHashCode():X}", "out", "allow", "udp", dns, "53", ct);
-                await AddRuleAsync($"{groupTag}_Allow_Dns_Tcp_{dns.GetHashCode():X}", "out", "allow", "tcp", dns, "53", ct);
+                AddRule(rules, $"{groupTag}_Allow_Dns_Udp_{RuleToken(dns)}", DirectionOut, ActionAllow,
+                    ProtocolUdp, dns.Trim(), "53");
+                AddRule(rules, $"{groupTag}_Allow_Dns_Tcp_{RuleToken(dns)}", DirectionOut, ActionAllow,
+                    ProtocolTcp, dns.Trim(), "53");
+            }
+
+            // Block DNS and DoT on the physical adapters so lookups cannot leak outside the tunnel.
+            // Blocking by local address keeps the tunnel adapter (and its DNS) untouched, because a
+            // block rule always takes precedence over allow rules on the same interface.
+            string? physicalIps = GetPhysicalLocalAddresses(snapshot.VpnInterfaceAlias);
+            if (physicalIps is not null)
+            {
+                AddRule(rules, $"{groupTag}_Block_Dns_Udp53", DirectionOut, ActionBlock, ProtocolUdp, "*", "53",
+                    localAddresses: physicalIps);
+                AddRule(rules, $"{groupTag}_Block_Dns_Tcp53", DirectionOut, ActionBlock, ProtocolTcp, "*", "53",
+                    localAddresses: physicalIps);
+                AddRule(rules, $"{groupTag}_Block_DoT_Tcp853", DirectionOut, ActionBlock, ProtocolTcp, "*", "853",
+                    localAddresses: physicalIps);
             }
         }
 
-        await AddRuleAsync($"{groupTag}_Block_Dns_Udp53", "out", "block", "udp", "any", "53", ct);
-        await AddRuleAsync($"{groupTag}_Block_Dns_Tcp53", "out", "block", "tcp", "any", "53", ct);
-        await AddRuleAsync($"{groupTag}_Block_DoT_Tcp853", "out", "block", "tcp", "any", "853", ct);
-        await AddRuleAsync($"{groupTag}_Block_All_Out", "out", "block", "any", "any", null, ct);
-
-        if (snapshot.BlockIpv6OutsideTunnel || snapshot.Mode == ShieldMode.EmergencyLockdown)
+        if (snapshot.BlockIpv6OutsideTunnel)
         {
-            // Use the NetShield_ prefix so the rule is removed together with the rest of the batch.
-            await RunNetshAsync($"""advfirewall firewall add rule name="{groupTag}_Block_IPv6_Out" dir=out action=block protocol=any remoteip=2000::/3,fc00::/7,fe80::/10""", ct);
+            // Block global IPv6 outside the tunnel (link-local is left alone so NDP/DHCPv6 keep working).
+            AddRule(rules, $"{groupTag}_Block_IPv6_Out", DirectionOut, ActionBlock, ProtocolAny, "2000::/3,fc00::/7");
         }
     }
 
-   private static Task AddRuleAsync(string name, string dir, string action, string protocol, string remoteIp, string? remotePort, CancellationToken ct)
+    private static void AddRule(
+        object rules,
+        string name,
+        int direction,
+        int action,
+        int protocol,
+        string remoteAddresses,
+        string? remotePorts = null,
+        string? localAddresses = null,
+        string? localPorts = null)
     {
-        if (string.IsNullOrWhiteSpace(name) || string.IsNullOrWhiteSpace(dir) ||
-            string.IsNullOrWhiteSpace(action) || string.IsNullOrWhiteSpace(protocol) ||
-            string.IsNullOrWhiteSpace(remoteIp))
-        {
-            throw new ArgumentException($"Пустой параметр правила netsh: name='{name}', dir='{dir}', action='{action}', protocol='{protocol}', remoteIp='{remoteIp}'.");
-        }
+        if (string.IsNullOrWhiteSpace(name))
+            throw new ArgumentException("Пустое имя правила файрвола.");
 
-        var args = new StringBuilder();
-        args.Append($"advfirewall firewall add rule name=\"{name}\" dir={dir} action={action} protocol={protocol} remoteip={remoteIp}");
-        if (!string.IsNullOrWhiteSpace(remotePort))
-            args.Append($" remoteport={remotePort}");
+        Type ruleType = Type.GetTypeFromCLSID(RuleClsid)
+            ?? throw new InvalidOperationException("COM-класс HNetCfg.FwRule недоступен.");
 
-        return RunNetshAsync(args.ToString(), ct);
+        dynamic rule = Activator.CreateInstance(ruleType)!;
+        rule.Name = name;
+        rule.Description = "NetShield firewall policy rule";
+        rule.Direction = direction;
+        rule.Action = action;
+        rule.Protocol = protocol;
+        rule.RemoteAddresses = remoteAddresses;
+        if (!string.IsNullOrWhiteSpace(remotePorts)) rule.RemotePorts = remotePorts;
+        if (!string.IsNullOrWhiteSpace(localAddresses)) rule.LocalAddresses = localAddresses;
+        if (!string.IsNullOrWhiteSpace(localPorts)) rule.LocalPorts = localPorts;
+        rule.Profiles = ProfilesAll;
+        rule.Enabled = true;
+
+        dynamic comRules = rules;
+        comRules.Add(rule);
     }
 
-
-    private static async Task VerifyBatchRulesAsync(string groupTag, CancellationToken ct)
+    private static void VerifyBatchRules(object rules, string groupTag, ShieldMode mode)
     {
-        string expectedName = $"{groupTag}_Block_All_Out";
-        string output = await RunNetshAsync($"advfirewall firewall show rule name=\"{expectedName}\"", ct);
-        if (!output.Contains(expectedName, StringComparison.OrdinalIgnoreCase))
-            throw new InvalidOperationException($"Верификация пакета {groupTag} не прошла.");
+        string expected = mode == ShieldMode.EmergencyLockdown
+            ? $"{groupTag}_Block_All_Out"
+            : $"{groupTag}_Allow_Loopback";
+
+        List<string> names = ListRuleNames(rules);
+        if (!names.Contains(expected, StringComparer.OrdinalIgnoreCase))
+            throw new InvalidOperationException($"Верификация пакета {groupTag} не прошла: правило {expected} не найдено.");
     }
 
-
-    private static async Task<int> RemoveRulesByPrefixAsync(string prefix, string? exceptTag, CancellationToken ct)
+    private static int RemoveRulesByPrefix(object rules, string prefix, string? exceptTag)
     {
-        string output = await RunNetshAsync("advfirewall firewall show rule name=all", ct);
-        var names = output.Split('\n')
-            .Select(l => l.Trim())
-            .Where(l => l.StartsWith("Rule Name:", StringComparison.OrdinalIgnoreCase))
-            .Select(l => l["Rule Name:".Length..].Trim())
-            .Where(n => n.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
-            .Where(n => exceptTag is null || !n.StartsWith(exceptTag, StringComparison.OrdinalIgnoreCase))
-            .Distinct()
-            .ToList();
-
+        dynamic comRules = rules;
         int removed = 0;
-        foreach (string name in names)
+        foreach (string name in ListRuleNames(rules))
         {
+            if (!name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) continue;
+            if (exceptTag is not null && name.StartsWith(exceptTag, StringComparison.OrdinalIgnoreCase)) continue;
+
             try
             {
-                await RunNetshAsync($"advfirewall firewall delete rule name=\"{name}\"", ct);
+                comRules.Remove(name);
                 removed++;
             }
             catch { /* best effort: some rules may already be gone */ }
@@ -336,10 +437,86 @@ public sealed class FirewallPolicyManager : IFirewallPolicyManager
         return removed;
     }
 
-    private static async Task SafeRemoveTagAsync(string tag)
+    private static List<string> ListRuleNames(object rules)
     {
-        try { await RemoveRulesByPrefixAsync(tag, exceptTag: null, CancellationToken.None); }
-        catch { /* best effort */ }
+        dynamic comRules = rules;
+        var names = new List<string>();
+        foreach (dynamic rule in comRules)
+        {
+            try
+            {
+                string? name = rule.Name;
+                if (!string.IsNullOrEmpty(name)) names.Add(name);
+            }
+            catch { /* skip broken rule entries */ }
+        }
+
+        return names;
+    }
+
+    private static object OpenRules()
+    {
+        Type policyType = Type.GetTypeFromCLSID(PolicyClsid)
+            ?? throw new InvalidOperationException("COM-класс HNetCfg.FwPolicy2 недоступен.");
+        dynamic policy = Activator.CreateInstance(policyType)!;
+        object rules = policy.Rules;
+        return rules;
+    }
+
+    // ------------------------------------------------------------------ helpers
+
+    /// <summary>
+    /// Local IP addresses of physical (non-VPN) adapters. Used to block DNS/DoT only on the
+    /// direct path so the tunnel adapter keeps its DNS. Returns null when nothing is found.
+    /// </summary>
+    private static string? GetPhysicalLocalAddresses(string? vpnAlias)
+    {
+        try
+        {
+            var addresses = new List<string>();
+            foreach (NetworkInterface adapter in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (adapter.OperationalStatus != OperationalStatus.Up) continue;
+                if (adapter.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
+                if (IsVpnAdapter(adapter, vpnAlias)) continue;
+
+                foreach (UnicastIPAddressInformation unicast in adapter.GetIPProperties().UnicastAddresses)
+                {
+                    IPAddress address = unicast.Address;
+                    if (address.AddressFamily is not (AddressFamily.InterNetwork or AddressFamily.InterNetworkV6)) continue;
+                    if (address.IsIPv6LinkLocal) continue;
+                    addresses.Add(address.ToString());
+                }
+            }
+
+            addresses = addresses.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            return addresses.Count == 0 ? null : string.Join(",", addresses);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static bool IsVpnAdapter(NetworkInterface adapter, string? vpnAlias)
+    {
+        if (!string.IsNullOrWhiteSpace(vpnAlias) &&
+            string.Equals(adapter.Name, vpnAlias, StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        string text = $"{adapter.Name} {adapter.Description}";
+        return text.Contains("amnezia", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("wireguard", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("netshield", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("wintun", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string RuleToken(string value)
+    {
+        var builder = new StringBuilder(value.Length);
+        foreach (char c in value.Trim())
+            builder.Append(char.IsLetterOrDigit(c) ? c : '_');
+        return builder.ToString();
     }
 
     private static PolicySnapshot SignSnapshot(PolicySnapshot raw)
@@ -367,34 +544,43 @@ public sealed class FirewallPolicyManager : IFirewallPolicyManager
         File.Move(tmp, StateFilePath, overwrite: true);
     }
 
-    private static Mutex AcquireMutex()
+    /// <summary>
+    /// Acquires the cross-process firewall mutex. The returned lease releases the mutex on
+    /// dispose (all callers run inside Task.Run and do their work synchronously, so the owning
+    /// thread never changes between acquire and release).
+    /// </summary>
+    private static MutexLease? AcquireMutex()
     {
         var mutex = new Mutex(false, MutexName);
-        if (!mutex.WaitOne(TimeSpan.FromSeconds(15)))
-            throw new TimeoutException("Таймаут ожидания блокировки FirewallPolicyManager.");
-        return mutex;
+        try
+        {
+            if (mutex.WaitOne(MutexTimeoutMs))
+                return new MutexLease(mutex);
+        }
+        catch (AbandonedMutexException)
+        {
+            // The previous owner died without releasing the mutex — we now own it.
+            return new MutexLease(mutex);
+        }
+        catch
+        {
+            // fall through
+        }
+
+        mutex.Dispose();
+        return null;
     }
 
-    private static async Task<string> RunNetshAsync(string arguments, CancellationToken ct)
+    private sealed class MutexLease : IDisposable
     {
-        using var proc = new Process
+        private readonly Mutex _mutex;
+
+        public MutexLease(Mutex mutex) => _mutex = mutex;
+
+        public void Dispose()
         {
-            StartInfo = new ProcessStartInfo
-            {
-                FileName = "netsh.exe",
-                Arguments = arguments,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true
-            }
-        };
-        proc.Start();
-        string stdout = await proc.StandardOutput.ReadToEndAsync(ct);
-        string stderr = await proc.StandardError.ReadToEndAsync(ct);
-        await proc.WaitForExitAsync(ct);
-        if (proc.ExitCode != 0 && !stderr.Contains("No rules match", StringComparison.OrdinalIgnoreCase))
-            throw new InvalidOperationException($"netsh ({arguments}) завершился с кодом {proc.ExitCode}: {stderr}");
-        return stdout;
+            try { _mutex.ReleaseMutex(); } catch { /* not owned / already released */ }
+            _mutex.Dispose();
+        }
     }
 }

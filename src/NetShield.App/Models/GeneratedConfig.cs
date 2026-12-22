@@ -17,7 +17,9 @@ public sealed record GeneratedConfig(
     bool IsAmnezia = true,
     AmneziaObfuscation? Obfuscation = null)
 {
-    public string Endpoint => $"{Host}:{Port}";
+    public string Endpoint => Host.Contains(':') && !Host.StartsWith('[')
+        ? $"[{Host}]:{Port}"
+        : $"{Host}:{Port}";
 
     public string ProtocolLabel => "AmneziaWG";
 

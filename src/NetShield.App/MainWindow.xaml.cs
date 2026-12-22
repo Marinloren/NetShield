@@ -38,6 +38,8 @@ public partial class MainWindow : Window
     /// <summary>Periodically verifies that the tunnel service is really running while connected.</summary>
     private readonly DispatcherTimer _tunnelMonitor = new() { Interval = TimeSpan.FromSeconds(30) };
     private bool _checkingTunnel;
+    private int _monitorTicks;
+    private int _trafficProbeFailures;
 
     /// <summary>Set by App to wire tray icon events.</summary>
     public TrayIconService? TrayService { get; set; }
@@ -131,6 +133,12 @@ public partial class MainWindow : Window
                             _currentMode = res.ActiveMode;
                             AppendLog("Туннель AmneziaWG не запущен — защита файрвола снята. Нажмите «Подключиться».", LogLevel.Warning);
                         }
+                    }
+                    else
+                    {
+                        // Tunnel is still running from a previous session — re-adopt it so the
+                        // firewall rules are rebuilt with the current adapters/endpoint.
+                        await AdoptExistingTunnelAsync(fromInitialize: true);
                     }
                 }
                 else if (_currentMode == ShieldMode.EmergencyLockdown)
@@ -270,67 +278,97 @@ public partial class MainWindow : Window
                 .Split([',', ';'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
                 .ToArray();
 
-            var snapshot = new PolicySnapshot(
-                Guid.NewGuid(),
-                DateTimeOffset.UtcNow,
-                ShieldMode.Protected,
-                AmneziaConfigService.TunnelName,
-                [endpointIp],
-                dnsServers,
-                true,
-                string.Empty,
-                VpnPort: config.Port);
-
-            var apply = await _policyManager.ApplyAtomicAsync(snapshot, CancellationToken.None);
-            if (!apply.Success)
+            // Firewall rules are applied only AFTER the tunnel is confirmed to work. In the
+            // normal mode the computer keeps its usual internet access while connecting, so a
+            // failed attempt never leaves the machine without internet.
+            // The only exception is an active Kill Switch (EmergencyLockdown): it is switched to
+            // Protected first so the VPN endpoint becomes reachable — otherwise the tunnel could
+            // never start while the block-all rule is in place.
+            bool wasLockedDown = _currentMode == ShieldMode.EmergencyLockdown;
+            if (wasLockedDown)
             {
-                AppendLog($"Не удалось применить правила файрвола: {apply.Message}", LogLevel.Error);
-                return;
+                SetBusy(true, "Готовим правила файрвола для подключения…");
+                var pre = await _policyManager.ApplyAtomicAsync(
+                    BuildProtectedSnapshot(config, endpointIp, dnsServers, ConnectivityService.FindVpnAdapterName()),
+                    CancellationToken.None);
+                AppendLog(pre.Success
+                        ? "Kill Switch: блокировка снята на время установления туннеля."
+                        : $"Не удалось подготовить правила файрвола: {pre.Message}",
+                    pre.Success ? LogLevel.Info : LogLevel.Warning);
             }
 
-            AppendLog(apply.Message, apply.Success ? LogLevel.Success : LogLevel.Error);
-
+            SetBusy(true, "Запускаем туннель AmneziaWG…");
             TunnelCommandResult started = await _tunnel.ConnectAsync(path, AmneziaConfigService.TunnelName, CancellationToken.None);
-            if (!started.Success)
-            {
-                AppendLog($"Не удалось запустить туннель: {started.Message}", LogLevel.Error);
-                var rollback = await _policyManager.DisableAtomicAsync(CancellationToken.None);
-                _currentMode = rollback.ActiveMode;
-                UpdateStatusUi();
-                return;
-            }
+            bool up = started.Success && await WaitForTunnelAsync(TimeSpan.FromSeconds(15), dnsServers);
 
-            // The service started, but the tunnel may still fail to come up (server unreachable,
-            // UDP blocked, stale config). Verify it really works, retry once, and roll the
-            // firewall back when it does not — otherwise the user is left with no internet.
-            _currentMode = ShieldMode.Protected;
-            bool up = await WaitForTunnelAsync(TimeSpan.FromSeconds(10));
             if (!up)
             {
-                AppendLog("Туннель не поднялся с первой попытки — повторяем подключение…", LogLevel.Warning);
+                AppendLog("Туннель не поднялся с первой попытки — перезапускаем службу и пробуем ещё раз…", LogLevel.Warning);
                 await _tunnel.DisconnectAsync(AmneziaConfigService.TunnelName, CancellationToken.None);
-                await Task.Delay(1500, CancellationToken.None);
+                await Task.Delay(1000, CancellationToken.None);
                 started = await _tunnel.ConnectAsync(path, AmneziaConfigService.TunnelName, CancellationToken.None);
-                up = started.Success && await WaitForTunnelAsync(TimeSpan.FromSeconds(12));
+                up = started.Success && await WaitForTunnelAsync(TimeSpan.FromSeconds(15), dnsServers);
             }
 
             if (!up)
             {
-                AppendLog("Не удалось поднять туннель AmneziaWG — откатываем правила файрвола, интернет восстановлен напрямую.", LogLevel.Error);
+                AppendLog("Не удалось поднять туннель AmneziaWG.", LogLevel.Error);
                 AppendLog("Возможные причины: сервер недоступен, провайдер блокирует UDP, конфиг устарел. " +
                     "Попробуйте «Сгенерировать конфиг» или выберите другую страну.", LogLevel.Warning);
-                var rollback = _killSwitch
-                    ? await _policyManager.EnableEmergencyLockdownAsync("Туннель не поднялся", Array.Empty<string>(), CancellationToken.None)
-                    : await _policyManager.DisableAtomicAsync(CancellationToken.None);
-                _currentMode = rollback.ActiveMode;
+                await _tunnel.DisconnectAsync(AmneziaConfigService.TunnelName, CancellationToken.None);
+
+                if (_killSwitch)
+                {
+                    var locked = await _policyManager.EnableEmergencyLockdownAsync(
+                        "Туннель не поднялся", Array.Empty<string>(), CancellationToken.None);
+                    _currentMode = locked.ActiveMode;
+                    AppendLog(locked.Success
+                            ? "Kill Switch активен — интернет заблокирован до подключения VPN."
+                            : locked.Message,
+                        locked.Success ? LogLevel.Warning : LogLevel.Error);
+                }
+                else
+                {
+                    // In normal mode no blocking rules were applied, so internet worked all along.
+                    var cleanup = await _policyManager.DisableAtomicAsync(CancellationToken.None);
+                    _currentMode = cleanup.ActiveMode;
+                    AppendLog(wasLockedDown
+                            ? "Блокировка снята — интернет работает напрямую."
+                            : "Правила файрвола не применялись — интернет работает напрямую.",
+                        LogLevel.Info);
+                }
+
                 UpdateStatusUi();
                 TrayService?.ShowNotification("NetShield: туннель не поднялся",
-                    "Правила файрвола откатаны — интернет работает напрямую. Попробуйте другой конфиг.");
+                    _killSwitch
+                        ? "Kill Switch остаётся активным — интернет заблокирован до подключения VPN."
+                        : "Интернет работает напрямую. Попробуйте другой конфиг или повторите подключение.");
                 await RunConnectivityCheckAsync(announce: false);
                 return;
             }
 
+            // The tunnel really works: the service is running, the VPN adapter is up and a DNS
+            // probe through the tunnel answered. Now apply the protection policy around it.
+            SetBusy(true, "Применяем правила защиты…");
+            string? vpnAlias = ConnectivityService.FindVpnAdapterName();
+            PolicySnapshot snapshot = BuildProtectedSnapshot(config, endpointIp, dnsServers, vpnAlias);
+            var apply = await _policyManager.ApplyAtomicAsync(snapshot, CancellationToken.None);
+            if (!apply.Success)
+            {
+                AppendLog($"Не удалось применить правила файрвола: {apply.Message}", LogLevel.Error);
+                await _tunnel.DisconnectAsync(AmneziaConfigService.TunnelName, CancellationToken.None);
+                var fallback = _killSwitch
+                    ? await _policyManager.EnableEmergencyLockdownAsync("Правила не применены", Array.Empty<string>(), CancellationToken.None)
+                    : await _policyManager.DisableAtomicAsync(CancellationToken.None);
+                _currentMode = fallback.ActiveMode;
+                UpdateStatusUi();
+                return;
+            }
+
+            AppendLog(apply.Message, LogLevel.Success);
+            _currentMode = ShieldMode.Protected;
             AppendLog(started.Message, LogLevel.Success);
+            UpdateDetails();
             UpdateStatusUi();
             TrayService?.ShowNotification("NetShield подключён", $"AmneziaWG · {config.Endpoint}");
 
@@ -348,6 +386,26 @@ public partial class MainWindow : Window
         {
             SetBusy(false, "Готово");
         }
+    }
+
+    /// <summary>Builds the Protected policy snapshot for a config (IPv6 is blocked only when the tunnel carries no IPv6).</summary>
+    private static PolicySnapshot BuildProtectedSnapshot(
+        GeneratedConfig config,
+        string endpointIp,
+        string[] dnsServers,
+        string? vpnAlias)
+    {
+        bool configHasIpv6 = config.ClientAddress.Contains(':', StringComparison.Ordinal);
+        return new PolicySnapshot(
+            Guid.NewGuid(),
+            DateTimeOffset.UtcNow,
+            ShieldMode.Protected,
+            vpnAlias,
+            [endpointIp],
+            dnsServers,
+            BlockIpv6OutsideTunnel: !configHasIpv6,
+            string.Empty,
+            VpnPort: config.Port);
     }
 
     /// <summary>
@@ -606,10 +664,11 @@ public partial class MainWindow : Window
     // ------------------------------------------------------------------ tunnel state verification
 
     /// <summary>
-    /// Waits until the tunnel really works: the service is running AND a VPN adapter is Up.
-    /// Polls every 500 ms so a slow handshake does not look like a failure.
+    /// Waits until the tunnel really works: the service is running, a VPN adapter is Up AND a DNS
+    /// probe through the tunnel answers. Polls every 500 ms so a slow handshake does not look like
+    /// a failure, and a tunnel that is "up" without a working handshake is not accepted.
     /// </summary>
-    private async Task<bool> WaitForTunnelAsync(TimeSpan timeout)
+    private async Task<bool> WaitForTunnelAsync(TimeSpan timeout, string[] dnsServers)
     {
         var sw = Stopwatch.StartNew();
         while (sw.Elapsed < timeout)
@@ -618,8 +677,11 @@ public partial class MainWindow : Window
             try { running = await _tunnel.IsRunningAsync(AmneziaConfigService.TunnelName, CancellationToken.None); }
             catch { running = false; }
 
-            if (running && ConnectivityService.IsVpnAdapterUp())
+            if (running && ConnectivityService.IsVpnAdapterUp() &&
+                await ConnectivityService.ProbeTunnelTrafficAsync(dnsServers, CancellationToken.None))
+            {
                 return true;
+            }
 
             await Task.Delay(500);
         }
@@ -647,12 +709,36 @@ public partial class MainWindow : Window
 
             if (_currentMode == ShieldMode.Protected && !running)
             {
+                _trafficProbeFailures = 0;
                 await HandleTunnelLostAsync("Туннель AmneziaWG остановился неожиданно (аварийное отключение)");
             }
             else if (_currentMode == ShieldMode.Disabled && running)
             {
                 AppendLog("Обнаружено уже существующее подключение AmneziaWG — синхронизируем состояние.", LogLevel.Info);
                 await AdoptExistingTunnelAsync();
+            }
+            else if (_currentMode == ShieldMode.Protected && running)
+            {
+                // Every ~30 seconds verify that traffic really flows through the tunnel: a running
+                // service with a dead handshake reports "connected" but leaves the user offline.
+                _monitorTicks++;
+                if (_monitorTicks % 5 != 0) return;
+
+                string[] dnsServers = (_config?.DnsServers ?? string.Empty)
+                    .Split([',', ';'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+
+                bool trafficOk = await ConnectivityService.ProbeTunnelTrafficAsync(dnsServers, CancellationToken.None);
+                if (_busy) return;
+
+                if (trafficOk)
+                {
+                    _trafficProbeFailures = 0;
+                }
+                else if (++_trafficProbeFailures >= 2)
+                {
+                    _trafficProbeFailures = 0;
+                    await HandleTunnelLostAsync("Туннель AmneziaWG не пропускает трафик (DNS через туннель не отвечает)");
+                }
             }
         }
         finally
@@ -754,16 +840,7 @@ public partial class MainWindow : Window
             string[] dnsServers = config.DnsServers
                 .Split([',', ';'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
                 .ToArray();
-            var snapshot = new PolicySnapshot(
-                Guid.NewGuid(),
-                DateTimeOffset.UtcNow,
-                ShieldMode.Protected,
-                AmneziaConfigService.TunnelName,
-                [endpointIp],
-                dnsServers,
-                true,
-                string.Empty,
-                VpnPort: config.Port);
+            var snapshot = BuildProtectedSnapshot(config, endpointIp, dnsServers, ConnectivityService.FindVpnAdapterName());
 
             var apply = await _policyManager.ApplyAtomicAsync(snapshot, CancellationToken.None);
             if (!apply.Success)
@@ -1209,72 +1286,45 @@ public partial class MainWindow : Window
         dialog.ShowDialog();
         if (dialog.Result is not { } updated) return;
 
-        // Regenerate the raw .conf text with the new parameters.
-        string rawText = BuildRawTextFromConfig(updated);
-        GeneratedConfig newConfig = updated with { RawText = rawText };
+        // Patch the raw .conf text, keeping keys, obfuscation and all other fields intact.
+        GeneratedConfig newConfig = AmneziaConfigService.ApplyTunnelSettings(
+            _config, updated.Host, updated.Port, updated.Mtu, updated.DnsServers, updated.KeepAliveSeconds);
 
-        // Save the updated config.
         try
         {
+            // Persist to the source config as well, otherwise the next connect would reload the
+            // old file (WARP slot or the country .conf) and silently discard the new settings.
+            if (_selectedCountry is { } country && File.Exists(country.FilePath))
+            {
+                await _configs.SaveAsync(newConfig, country.FilePath, CancellationToken.None);
+                AppendLog($"Параметры туннеля сохранены в конфиг страны {country.Title} ({country.FileName}).", LogLevel.Success);
+            }
+            else
+            {
+                await _configs.SaveAsync(newConfig, AmneziaConfigService.WarpConfigPath, CancellationToken.None);
+                AppendLog("Параметры туннеля сохранены в WARP-конфиг.", LogLevel.Success);
+            }
+
             await _configs.SaveAsync(newConfig, AmneziaConfigService.DefaultConfigPath, CancellationToken.None);
             _config = newConfig;
-            AppendLog("Параметры туннеля обновлены. Перезапускаю туннель…", LogLevel.Info);
+            UpdateDetails();
+            await ValidateConfigAsync(announce: false);
 
-            // Restart the tunnel with the new config.
             if (_currentMode == ShieldMode.Protected)
             {
+                AppendLog("Перезапускаю туннель с новыми параметрами…", LogLevel.Info);
                 await DisconnectAsync(runChecks: false);
                 await ConnectAsync();
             }
             else
             {
-                UpdateDetails();
-                await ValidateConfigAsync(announce: false);
+                UpdateStatusUi();
             }
         }
         catch (Exception ex)
         {
             AppendLog($"Не удалось сохранить параметры туннеля: {ex.Message}", LogLevel.Error);
         }
-    }
-
-    /// <summary>Builds the raw .conf text from a GeneratedConfig record.</summary>
-    private static string BuildRawTextFromConfig(GeneratedConfig config)
-    {
-        var lines = new List<string>
-        {
-            "[Interface]",
-            $"PrivateKey = {config.PrivateKey}",
-            $"Address = {config.ClientAddress}",
-            $"DNS = {config.DnsServers}",
-            $"MTU = {config.Mtu}"
-        };
-
-        // Add obfuscation parameters if present.
-        if (config.Obfuscation is { } obf)
-        {
-            lines.Add($"Jc = {obf.Jc}");
-            lines.Add($"Jmin = {obf.Jmin}");
-            lines.Add($"Jmax = {obf.Jmax}");
-            lines.Add($"S1 = {obf.S1}");
-            lines.Add($"S2 = {obf.S2}");
-            lines.Add($"S3 = {obf.S3}");
-            lines.Add($"S4 = {obf.S4}");
-            lines.Add($"H1 = {obf.H1}");
-            lines.Add($"H2 = {obf.H2}");
-            lines.Add($"H3 = {obf.H3}");
-            lines.Add($"H4 = {obf.H4}");
-            if (!string.IsNullOrWhiteSpace(obf.I1))
-                lines.Add($"I1 = {obf.I1}");
-        }
-
-        lines.Add("");
-        lines.Add("[Peer]");
-        lines.Add($"PublicKey = {config.ServerPublicKey}");
-        lines.Add($"Endpoint = {config.Endpoint}");
-        lines.Add($"PersistentKeepalive = {config.KeepAliveSeconds}");
-
-        return string.Join("\n", lines) + "\n";
     }
 
     private async Task RunConnectivityCheckAsync(bool announce)
