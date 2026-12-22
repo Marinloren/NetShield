@@ -28,7 +28,7 @@ public sealed class AmneziaApiService
         {
             using var request = new HttpRequestMessage(HttpMethod.Get, $"{ApiUrl}?mode=awg2&count={count}");
             request.Headers.TryAddWithoutValidation("Accept", "application/json");
-            request.Headers.TryAddWithoutValidation("User-Agent", "NetShield/1.2");
+            request.Headers.TryAddWithoutValidation("User-Agent", "NetShield/1.2.1");
 
             using HttpResponseMessage response = await Http.SendAsync(request, ct);
             string json = await response.Content.ReadAsStringAsync(ct);

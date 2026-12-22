@@ -322,7 +322,9 @@ public sealed class FirewallPolicyManager : IFirewallPolicyManager
         }
 
         // Protected (and any non-lockdown policy): explicit allows plus targeted blocks.
-        AddRule(rules, $"{groupTag}_Allow_Loopback", DirectionOut, ActionAllow, ProtocolAny, "127.0.0.0/8,::1");
+        // NOTE: the Firewall COM API rejects the IPv6 loopback address ("::1") with 0xD000000D
+        // (loopback traffic is never filtered by Windows Firewall anyway), so IPv4 only here.
+        AddRule(rules, $"{groupTag}_Allow_Loopback", DirectionOut, ActionAllow, ProtocolAny, "127.0.0.0/8");
 
         foreach (string ip in snapshot.AllowedRemoteIps.Where(s => !string.IsNullOrWhiteSpace(s)))
         {
@@ -484,7 +486,8 @@ public sealed class FirewallPolicyManager : IFirewallPolicyManager
                 {
                     IPAddress address = unicast.Address;
                     if (address.AddressFamily is not (AddressFamily.InterNetwork or AddressFamily.InterNetworkV6)) continue;
-                    if (address.IsIPv6LinkLocal) continue;
+                    // Link-local (zone-suffixed) and loopback addresses are rejected by the Firewall COM API.
+                    if (address.IsIPv6LinkLocal || IPAddress.IsLoopback(address)) continue;
                     addresses.Add(address.ToString());
                 }
             }
