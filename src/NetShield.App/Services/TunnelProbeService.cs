@@ -68,4 +68,48 @@ public sealed class TunnelProbeService
             ProbeCount,
             received);
     }
+
+    /// <summary>
+    /// Measures latency through the active tunnel with a DNS query to the config's servers.
+    /// ICMP is blocked by the firewall while Protected, so a DNS round-trip is the honest
+    /// "ping through the tunnel" measurement. Returns the average of the successful probes.
+    /// </summary>
+    public async Task<TunnelProbeResult> ProbeTunnelAsync(string[] dnsServers, CancellationToken ct)
+    {
+        if (dnsServers.Length == 0)
+            return new TunnelProbeResult(false, null, false, null, 0, 0);
+
+        int sent = 0, received = 0;
+        double totalMs = 0;
+
+        foreach (string server in dnsServers.Take(2))
+        {
+            for (int i = 0; i < 2; i++)
+            {
+                ct.ThrowIfCancellationRequested();
+                sent++;
+                double? ms = await ConnectivityService.ProbeDnsLatencyAsync(
+                    server, "clients3.google.com", TimeSpan.FromSeconds(2), ct);
+                if (ms is not null)
+                {
+                    received++;
+                    totalMs += ms.Value;
+                }
+
+                if (i < 1)
+                    await Task.Delay(BetweenProbes, ct);
+            }
+
+            if (received > 0)
+                break; // the first server that answers is enough for a latency sample
+        }
+
+        return new TunnelProbeResult(
+            true,
+            null,
+            received > 0,
+            received > 0 ? totalMs / received : null,
+            sent,
+            received);
+    }
 }

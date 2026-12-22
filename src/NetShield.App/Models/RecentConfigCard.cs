@@ -67,19 +67,20 @@ public sealed class RecentConfigCard : INotifyPropertyChanged
         StatusText = "проверка…";
     }
 
-    public void SetProbeResult(TunnelProbeResult result)
+    /// <summary>Result of a direct ICMP ping to the endpoint (server reachability, not tunnel latency).</summary>
+    public void SetEndpointResult(TunnelProbeResult result)
     {
         if (!result.Resolved)
         {
             Status = RecentProbeStatus.Fail;
-            StatusText = "endpoint не резолвится";
+            StatusText = "до сервера: не резолвится";
             return;
         }
 
         if (!result.Reachable)
         {
             Status = RecentProbeStatus.Fail;
-            StatusText = "недоступен";
+            StatusText = "до сервера: недоступен";
             return;
         }
 
@@ -87,8 +88,22 @@ public sealed class RecentConfigCard : INotifyPropertyChanged
         int loss = result.Sent > 0 ? result.Sent - result.Received : 0;
         Status = loss > 0 ? RecentProbeStatus.Degraded : RecentProbeStatus.Ok;
         StatusText = loss > 0
-            ? $"{result.AverageMs:F0} мс · потери {loss}/{result.Sent}"
-            : $"{result.AverageMs:F0} мс";
+            ? $"до сервера: {result.AverageMs:F0} мс · потери {loss}/{result.Sent}"
+            : $"до сервера: {result.AverageMs:F0} мс";
+    }
+
+    /// <summary>Result of a DNS probe through the active tunnel — the real tunnel latency.</summary>
+    public void SetTunnelResult(TunnelProbeResult result)
+    {
+        if (!result.Reachable)
+        {
+            Status = RecentProbeStatus.Fail;
+            StatusText = "через туннель: не отвечает";
+            return;
+        }
+
+        Status = RecentProbeStatus.Ok;
+        StatusText = $"через туннель: {result.AverageMs:F0} мс";
     }
 
     public void SetProbeFailed()

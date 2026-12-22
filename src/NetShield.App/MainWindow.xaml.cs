@@ -384,6 +384,7 @@ public partial class MainWindow : Window
             AppendLog(started.Message, LogLevel.Success);
             UpdateDetails();
             UpdateStatusUi();
+            QueueRecentProbe();
             TrayService?.ShowNotification("NetShield подключён", $"AmneziaWG · {config.Endpoint}");
 
             // Start the background watchdog while the tunnel is up (it audits firewall rules
@@ -790,6 +791,8 @@ public partial class MainWindow : Window
         foreach (RecentConfigCard card in cards)
             card.SetChecking();
 
+        bool tunnelUp = _currentMode == ShieldMode.Protected && ConnectivityService.IsVpnAdapterUp();
+
         _ = Task.Run(async () =>
         {
             try
@@ -808,8 +811,20 @@ public partial class MainWindow : Window
 
                     try
                     {
-                        TunnelProbeResult result = await _probes.ProbeAsync(card.Config.Host, cts.Token);
-                        card.SetProbeResult(result);
+                        // The active config while the tunnel is up is measured through the tunnel
+                        // (DNS probe); every other card gets a direct ping to its endpoint.
+                        if (tunnelUp && card.IsActive)
+                        {
+                            string[] dns = card.Config.DnsServers
+                                .Split([',', ';'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                            TunnelProbeResult tunnel = await _probes.ProbeTunnelAsync(dns, cts.Token);
+                            card.SetTunnelResult(tunnel);
+                        }
+                        else
+                        {
+                            TunnelProbeResult result = await _probes.ProbeAsync(card.Config.Host, cts.Token);
+                            card.SetEndpointResult(result);
+                        }
                     }
                     catch (OperationCanceledException)
                     {
@@ -1011,6 +1026,7 @@ public partial class MainWindow : Window
             }
 
             UpdateStatusUi();
+            QueueRecentProbe();
             TrayService?.ShowNotification("NetShield: VPN отключён",
                 _killSwitch ? "Туннель AmneziaWG оборвался — Kill Switch блокирует интернет." : "Туннель AmneziaWG оборвался — защита снята.");
             await RunConnectivityCheckAsync(announce: false);
@@ -1092,6 +1108,7 @@ public partial class MainWindow : Window
             UpdateDetails();
             await ValidateConfigAsync(announce: false);
             UpdateStatusUi();
+            QueueRecentProbe();
             TrayService?.ShowNotification("NetShield подключён", $"AmneziaWG · {config.Endpoint} (существующее подключение)");
 
             // Keep the watchdog running for the adopted tunnel as well.
@@ -1142,6 +1159,7 @@ public partial class MainWindow : Window
             }
 
             UpdateStatusUi();
+            QueueRecentProbe();
             if (runChecks) await RunConnectivityCheckAsync(announce: false);
         }
         catch (Exception ex)

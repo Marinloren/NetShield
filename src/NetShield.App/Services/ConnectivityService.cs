@@ -154,8 +154,15 @@ public sealed class ConnectivityService
     /// response comes back. Used as a real traffic probe through the tunnel.
     /// </summary>
     public static async Task<bool> ProbeDnsAsync(string server, string host, TimeSpan timeout, CancellationToken ct)
+        => await ProbeDnsLatencyAsync(server, host, timeout, ct) is not null;
+
+    /// <summary>
+    /// Sends a plain UDP DNS query and returns the round-trip time in milliseconds, or null when
+    /// the server did not answer. Used to measure latency through the tunnel.
+    /// </summary>
+    public static async Task<double?> ProbeDnsLatencyAsync(string server, string host, TimeSpan timeout, CancellationToken ct)
     {
-        if (!IPAddress.TryParse(server.Trim(), out IPAddress? address)) return false;
+        if (!IPAddress.TryParse(server.Trim(), out IPAddress? address)) return null;
 
         try
         {
@@ -165,22 +172,25 @@ public sealed class ConnectivityService
 
             ushort id = (ushort)Random.Shared.Next(1, 65535);
             byte[] query = BuildDnsQuery(id, host);
+            Stopwatch sw = Stopwatch.StartNew();
             await udp.SendAsync(query, new IPEndPoint(address, 53), cts.Token);
 
             UdpReceiveResult result = await udp.ReceiveAsync(cts.Token);
+            sw.Stop();
+
             byte[] response = result.Buffer;
-            if (response.Length < 12) return false;
+            if (response.Length < 12) return null;
 
             ushort responseId = (ushort)((response[0] << 8) | response[1]);
-            if (responseId != id) return false;
-            if ((response[2] & 0x80) == 0) return false; // QR flag: must be a response
+            if (responseId != id) return null;
+            if ((response[2] & 0x80) == 0) return null; // QR flag: must be a response
 
             int rcode = response[3] & 0x0F;
-            return rcode != 2; // anything except SERVFAIL means the server actually answered
+            return rcode != 2 ? sw.Elapsed.TotalMilliseconds : null; // anything except SERVFAIL means the server answered
         }
         catch
         {
-            return false;
+            return null;
         }
     }
 

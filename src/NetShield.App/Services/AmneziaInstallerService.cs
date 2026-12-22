@@ -98,7 +98,7 @@ public sealed class AmneziaInstallerService
         try
         {
             using var request = new HttpRequestMessage(HttpMethod.Get, ReleasesApi);
-            request.Headers.TryAddWithoutValidation("User-Agent", "NetShield/1.2.3");
+            request.Headers.TryAddWithoutValidation("User-Agent", "NetShield/1.2.4");
             request.Headers.TryAddWithoutValidation("Accept", "application/vnd.github+json");
 
             using HttpResponseMessage response = await Http.SendAsync(request, ct);
