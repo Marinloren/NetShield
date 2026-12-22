@@ -258,7 +258,13 @@ public sealed class AmneziaConfigService
                 {
                     if (keepAliveSeconds > 0)
                     {
-                        result.Add($"PersistentKeepalive = {keepAliveSeconds}");
+                        // AWG 3.1 allows ranges ("25-35"): keep the original range when the user did not change the value.
+                        string existing = ValueAfterEquals(line);
+                        int dash = existing.IndexOf('-');
+                        bool keepRange = dash > 0 &&
+                                         int.TryParse(existing[..dash].Trim(), out int rangeStart) &&
+                                         rangeStart == keepAliveSeconds;
+                        result.Add(keepRange ? raw : $"PersistentKeepalive = {keepAliveSeconds}");
                         keepAliveWritten = true;
                     }
                     continue;
@@ -287,6 +293,12 @@ public sealed class AmneziaConfigService
         if (line.Length == 0 || line.StartsWith('#') || line.StartsWith(';')) return false;
         int eq = line.IndexOf('=');
         return eq > 0 && line[..eq].Trim().Equals(key, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string ValueAfterEquals(string line)
+    {
+        int eq = line.IndexOf('=');
+        return eq >= 0 ? line[(eq + 1)..].Trim() : string.Empty;
     }
 
     /// <summary>Static + DNS validation of a generated config. The DNS lookup runs in parallel with the static checks.</summary>

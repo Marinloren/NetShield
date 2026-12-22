@@ -22,8 +22,10 @@ public partial class MainWindow : Window
     private readonly ConnectivityService _connectivityService = new();
     private readonly CountryConfigService _countries = new();
     private readonly WatchdogService _watchdog = new();
+    private readonly RecentConfigStore _recentStore = new();
 
     private readonly List<LogEntry> _log = [];
+    private List<RecentConfigEntry> _recentConfigs = [];
     private ShieldMode _currentMode = ShieldMode.Disabled;
     private GeneratedConfig? _config;
     private bool _auditHealthy = true;
@@ -180,6 +182,8 @@ public partial class MainWindow : Window
                         _activeSourceTitle = _config is null ? string.Empty : "WARP";
                     }
                 }
+
+                await LoadRecentConfigsAsync();
             }
             catch (Exception ex)
             {
@@ -567,6 +571,7 @@ public partial class MainWindow : Window
         }
 
         AppendLog(fetched.Message, LogLevel.Success);
+        await AddRecentConfigsAsync(fetched.Configs);
 
         // Pick the first config whose endpoint resolves to an IP, so the firewall can allow it.
         GeneratedConfig? chosen = null;
@@ -658,6 +663,144 @@ public partial class MainWindow : Window
         finally
         {
             SetBusy(false, footer);
+        }
+    }
+
+    // ------------------------------------------------------------------ recent configs
+
+    private async Task LoadRecentConfigsAsync()
+    {
+        try
+        {
+            _recentConfigs = await _recentStore.LoadAsync(CancellationToken.None);
+        }
+        catch
+        {
+            _recentConfigs = [];
+        }
+
+        if (_recentConfigs.Count == 0)
+        {
+            // Seed the history with the already saved WARP config so the column is not empty on first run.
+            GeneratedConfig? warp = await LoadWarpConfigAsync();
+            if (warp is not null)
+            {
+                _recentConfigs.Add(new RecentConfigEntry(warp, DateTimeOffset.UtcNow));
+                await SaveRecentAsync();
+            }
+        }
+
+        RefreshRecentCards();
+    }
+
+    private async Task AddRecentConfigsAsync(IReadOnlyList<GeneratedConfig> configs)
+    {
+        if (configs.Count == 0) return;
+
+        // The API returns several configs per request (one per endpoint) — keep all of them so the
+        // user can switch to another one from the "latest configs" column without re-requesting.
+        for (int i = configs.Count - 1; i >= 0; i--)
+        {
+            GeneratedConfig config = configs[i];
+            _recentConfigs.RemoveAll(e => SameConfig(e.Config, config));
+            _recentConfigs.Insert(0, new RecentConfigEntry(config, DateTimeOffset.UtcNow));
+        }
+
+        if (_recentConfigs.Count > RecentConfigStore.MaxItems)
+            _recentConfigs.RemoveRange(RecentConfigStore.MaxItems, _recentConfigs.Count - RecentConfigStore.MaxItems);
+
+        await SaveRecentAsync();
+        RefreshRecentCards();
+    }
+
+    private async Task SaveRecentAsync()
+    {
+        try
+        {
+            await _recentStore.SaveAsync(_recentConfigs, CancellationToken.None);
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"Не удалось сохранить историю конфигураций: {ex.Message}", LogLevel.Warning);
+        }
+    }
+
+    private static bool SameConfig(GeneratedConfig a, GeneratedConfig b) =>
+        !string.IsNullOrWhiteSpace(a.PrivateKey) &&
+        string.Equals(a.PrivateKey, b.PrivateKey, StringComparison.Ordinal) &&
+        string.Equals(a.Host, b.Host, StringComparison.OrdinalIgnoreCase) &&
+        a.Port == b.Port;
+
+    private bool IsActiveConfig(GeneratedConfig config) =>
+        _config is not null &&
+        !string.IsNullOrWhiteSpace(config.PrivateKey) &&
+        string.Equals(config.PrivateKey, _config.PrivateKey, StringComparison.Ordinal);
+
+    private void RefreshRecentCards()
+    {
+        if (RecentConfigList is null) return;
+
+        List<RecentConfigCard> cards = _recentConfigs
+            .Select(e => new RecentConfigCard(e.Config, e.ReceivedAtUtc, IsActiveConfig(e.Config)))
+            .ToList();
+
+        RecentConfigList.ItemsSource = cards;
+        RecentConfigCountText.Text = cards.Count == 0 ? "—" : cards.Count.ToString();
+        RecentConfigEmptyText.Visibility = cards.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private async void OnRecentConfigClick(object sender, RoutedEventArgs e)
+    {
+        if (_busy) return;
+        if ((sender as FrameworkElement)?.DataContext is not RecentConfigCard card || card.IsActive) return;
+
+        await UseRecentConfigAsync(card.Config);
+    }
+
+    private async Task UseRecentConfigAsync(GeneratedConfig source)
+    {
+        SetBusy(true, "Применяем выбранную конфигурацию…");
+        try
+        {
+            string? endpointIp = await ResolveEndpointIpAsync(source.Host, CancellationToken.None);
+            if (endpointIp is null)
+            {
+                AppendLog($"Endpoint {source.Host} выбранной конфигурации не резолвится.", LogLevel.Error);
+                return;
+            }
+
+            GeneratedConfig config = IPAddress.TryParse(source.Host, out _)
+                ? source
+                : AmneziaConfigService.RewriteEndpoint(source, endpointIp);
+
+            await _configs.SaveAsync(config, AmneziaConfigService.WarpConfigPath, CancellationToken.None);
+            await _configs.SaveAsync(config, AmneziaConfigService.DefaultConfigPath, CancellationToken.None);
+
+            _config = config;
+            _activeSourceTitle = "WARP";
+            SelectAutoWarp();
+            AppendLog($"Выбрана конфигурация из истории: {config.Endpoint}.", LogLevel.Success);
+            UpdateDetails();
+            await ValidateConfigAsync(announce: false);
+
+            if (_currentMode == ShieldMode.Protected)
+            {
+                AppendLog("Перезапускаю туннель с выбранной конфигурацией…", LogLevel.Info);
+                await DisconnectAsync(runChecks: false);
+                await ConnectAsync();
+            }
+            else
+            {
+                UpdateStatusUi();
+            }
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"Не удалось применить конфигурацию из истории: {ex.Message}", LogLevel.Error);
+        }
+        finally
+        {
+            SetBusy(false, "Готово");
         }
     }
 
@@ -1206,6 +1349,8 @@ public partial class MainWindow : Window
             ? $"найден: {_tunnel.ExecutablePath}"
             : "не найден — установится автоматически";
 
+        RefreshRecentCards();
+
         if (_config is null)
         {
             EndpointText.Text = "—";
@@ -1406,7 +1551,7 @@ public partial class MainWindow : Window
         BusyBar.Visibility = busy ? Visibility.Visible : Visibility.Collapsed;
         FooterText.Text = status ?? (busy ? "Выполняется…" : "Готово");
 
-        UIElement[] controls = [ConnectButton, RecheckButton, TunnelSettingsButton, KillSwitchToggle, CountryComboBox, AddConfigButton, OpenCountriesFolderButton];
+        UIElement[] controls = [ConnectButton, RecheckButton, TunnelSettingsButton, KillSwitchToggle, CountryComboBox, AddConfigButton, OpenCountriesFolderButton, RecentConfigList];
         foreach (UIElement control in controls)
             control.IsEnabled = !busy;
 
