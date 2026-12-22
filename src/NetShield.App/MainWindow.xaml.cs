@@ -23,9 +23,14 @@ public partial class MainWindow : Window
     private readonly CountryConfigService _countries = new();
     private readonly WatchdogService _watchdog = new();
     private readonly RecentConfigStore _recentStore = new();
+    private readonly TunnelProbeService _probes = new();
 
     private readonly List<LogEntry> _log = [];
     private List<RecentConfigEntry> _recentConfigs = [];
+    /// <summary>Cards are kept between refreshes so probe results survive list rebuilds.</summary>
+    private readonly Dictionary<string, RecentConfigCard> _recentCards = new(StringComparer.Ordinal);
+    private CancellationTokenSource? _recentProbeCts;
+    private DispatcherTimer? _recentProbeTimer;
     private ShieldMode _currentMode = ShieldMode.Disabled;
     private GeneratedConfig? _config;
     private bool _auditHealthy = true;
@@ -56,6 +61,11 @@ public partial class MainWindow : Window
 
         _tunnelMonitor.Tick += async (_, _) => await VerifyTunnelStateAsync();
         _tunnelMonitor.Start();
+
+        // Re-check every saved config (availability + average latency) once a minute.
+        _recentProbeTimer = new DispatcherTimer { Interval = TimeSpan.FromMinutes(1) };
+        _recentProbeTimer.Tick += (_, _) => QueueRecentProbe();
+        _recentProbeTimer.Start();
     }
 
     private void OnWindowClosing(object? sender, System.ComponentModel.CancelEventArgs e)
@@ -691,6 +701,7 @@ public partial class MainWindow : Window
         }
 
         RefreshRecentCards();
+        QueueRecentProbe();
     }
 
     private async Task AddRecentConfigsAsync(IReadOnlyList<GeneratedConfig> configs)
@@ -711,6 +722,7 @@ public partial class MainWindow : Window
 
         await SaveRecentAsync();
         RefreshRecentCards();
+        QueueRecentProbe();
     }
 
     private async Task SaveRecentAsync()
@@ -740,13 +752,86 @@ public partial class MainWindow : Window
     {
         if (RecentConfigList is null) return;
 
-        List<RecentConfigCard> cards = _recentConfigs
-            .Select(e => new RecentConfigCard(e.Config, e.ReceivedAtUtc, IsActiveConfig(e.Config)))
-            .ToList();
+        List<RecentConfigCard> cards = new(_recentConfigs.Count);
+        foreach (RecentConfigEntry entry in _recentConfigs)
+        {
+            string key = CardKey(entry.Config);
+            if (!_recentCards.TryGetValue(key, out RecentConfigCard? card))
+            {
+                card = new RecentConfigCard(entry.Config, entry.ReceivedAtUtc);
+                _recentCards[key] = card;
+            }
+
+            card.IsActive = IsActiveConfig(entry.Config);
+            cards.Add(card);
+        }
 
         RecentConfigList.ItemsSource = cards;
         RecentConfigCountText.Text = cards.Count == 0 ? "—" : cards.Count.ToString();
         RecentConfigEmptyText.Visibility = cards.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private static string CardKey(GeneratedConfig config) =>
+        $"{config.PrivateKey}|{config.Host}|{config.Port}";
+
+    /// <summary>
+    /// Probes every saved config in the background (a few at a time) and updates the cards.
+    /// Called on startup, after fetching new configs, after switching configs and once a minute.
+    /// </summary>
+    private void QueueRecentProbe()
+    {
+        if (_recentCards.Count == 0) return;
+
+        _recentProbeCts?.Cancel();
+        CancellationTokenSource cts = new();
+        _recentProbeCts = cts;
+
+        List<RecentConfigCard> cards = _recentCards.Values.ToList();
+        foreach (RecentConfigCard card in cards)
+            card.SetChecking();
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                using var gate = new SemaphoreSlim(3);
+                Task[] tasks = cards.Select(async card =>
+                {
+                    try
+                    {
+                        await gate.WaitAsync(cts.Token);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        return;
+                    }
+
+                    try
+                    {
+                        TunnelProbeResult result = await _probes.ProbeAsync(card.Config.Host, cts.Token);
+                        card.SetProbeResult(result);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        // Superseded by a newer probe run.
+                    }
+                    catch
+                    {
+                        card.SetProbeFailed();
+                    }
+                    finally
+                    {
+                        gate.Release();
+                    }
+                }).ToArray();
+
+                await Task.WhenAll(tasks);
+            }
+            catch
+            {
+                // Probing is best-effort; never crash the UI thread.
+            }
+        }, cts.Token);
     }
 
     private async void OnRecentConfigClick(object sender, RoutedEventArgs e)
@@ -782,6 +867,7 @@ public partial class MainWindow : Window
             AppendLog($"Выбрана конфигурация из истории: {config.Endpoint}.", LogLevel.Success);
             UpdateDetails();
             await ValidateConfigAsync(announce: false);
+            QueueRecentProbe();
 
             if (_currentMode == ShieldMode.Protected)
             {
