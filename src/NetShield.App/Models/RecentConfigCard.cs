@@ -92,18 +92,40 @@ public sealed class RecentConfigCard : INotifyPropertyChanged
             : $"до сервера: {result.AverageMs:F0} мс";
     }
 
-    /// <summary>Result of a DNS probe through the active tunnel — the real tunnel latency.</summary>
-    public void SetTunnelResult(TunnelProbeResult result)
+    /// <summary>
+    /// Result for the active card while the tunnel is up: two separate latencies —
+    /// "me → tunnel" (direct ping to the endpoint) and "tunnel → Google" (DNS round-trip through
+    /// the tunnel minus the direct leg). Shows both numbers so the user sees where the delay is.
+    /// </summary>
+    public void SetTunnelPair(TunnelProbeResult endpoint, TunnelProbeResult tunnel)
     {
-        if (!result.Reachable)
+        double? toTunnel = endpoint.Reachable ? endpoint.AverageMs : null;
+        double? throughTunnel = tunnel.Reachable ? tunnel.AverageMs : null;
+
+        if (toTunnel is null && throughTunnel is null)
         {
             Status = RecentProbeStatus.Fail;
-            StatusText = "через туннель: не отвечает";
+            StatusText = "туннель не отвечает";
             return;
         }
 
-        Status = RecentProbeStatus.Ok;
-        StatusText = $"через туннель: {result.AverageMs:F0} мс";
+        // The tunnel → Google part is the through-tunnel RTT minus the direct leg. The direct leg
+        // is measured with ICMP and the tunnel leg with UDP, so the difference can go slightly
+        // negative on a fast path — clamp it to zero instead of showing a minus.
+        double? fromTunnel = toTunnel is not null && throughTunnel is not null
+            ? Math.Max(0, throughTunnel.Value - toTunnel.Value)
+            : throughTunnel;
+
+        // Google Public DNS is the primary target; if it did not answer, the config's DNS server
+        // did, and the label must say so instead of pretending it was Google.
+        string target = string.Equals(tunnel.Ip, TunnelProbeService.GoogleDnsServer, StringComparison.Ordinal)
+            ? "Google"
+            : tunnel.Ip is not null ? $"DNS {tunnel.Ip}" : "Google";
+
+        Status = fromTunnel is null ? RecentProbeStatus.Degraded : RecentProbeStatus.Ok;
+        StatusText = toTunnel is not null
+            ? $"до туннеля: {toTunnel:F0} мс · от туннеля до {target}: {fromTunnel?.ToString("F0") ?? "нет связи"} мс"
+            : $"через туннель: {throughTunnel:F0} мс";
     }
 
     public void SetProbeFailed()

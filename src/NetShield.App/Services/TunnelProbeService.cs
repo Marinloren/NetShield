@@ -69,31 +69,38 @@ public sealed class TunnelProbeService
             received);
     }
 
+    /// <summary>Google Public DNS — the "address like Google's" the tunnel is measured against.</summary>
+    public const string GoogleDnsServer = "8.8.8.8";
+    private const string ProbeHost = "www.google.com";
+
     /// <summary>
-    /// Measures latency through the active tunnel with a DNS query to the config's servers.
-    /// ICMP is blocked by the firewall while Protected, so a DNS round-trip is the honest
-    /// "ping through the tunnel" measurement. Returns the average of the successful probes.
+    /// Measures the round-trip time through the active tunnel with a DNS query to Google Public DNS
+    /// (falling back to the config's own DNS servers). ICMP is not used here: the firewall may
+    /// drop it, and a DNS round-trip is a real packet that travels the whole tunnel path.
+    /// Returns the average of the successful probes and the server that answered.
     /// </summary>
     public async Task<TunnelProbeResult> ProbeTunnelAsync(string[] dnsServers, CancellationToken ct)
     {
-        if (dnsServers.Length == 0)
-            return new TunnelProbeResult(false, null, false, null, 0, 0);
+        // Google first — the user cares about the tunnel → Google latency; config DNS is the fallback.
+        string[] candidates = [GoogleDnsServer, .. dnsServers];
 
         int sent = 0, received = 0;
         double totalMs = 0;
+        string? answeredBy = null;
 
-        foreach (string server in dnsServers.Take(2))
+        foreach (string server in candidates.Take(3))
         {
             for (int i = 0; i < 2; i++)
             {
                 ct.ThrowIfCancellationRequested();
                 sent++;
                 double? ms = await ConnectivityService.ProbeDnsLatencyAsync(
-                    server, "clients3.google.com", TimeSpan.FromSeconds(2), ct);
+                    server, ProbeHost, TimeSpan.FromSeconds(2), ct);
                 if (ms is not null)
                 {
                     received++;
                     totalMs += ms.Value;
+                    answeredBy = server;
                 }
 
                 if (i < 1)
@@ -106,7 +113,7 @@ public sealed class TunnelProbeService
 
         return new TunnelProbeResult(
             true,
-            null,
+            answeredBy,
             received > 0,
             received > 0 ? totalMs / received : null,
             sent,

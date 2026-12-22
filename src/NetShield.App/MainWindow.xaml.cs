@@ -811,14 +811,17 @@ public partial class MainWindow : Window
 
                     try
                     {
-                        // The active config while the tunnel is up is measured through the tunnel
-                        // (DNS probe); every other card gets a direct ping to its endpoint.
+                        // The active config while the tunnel is up is measured in two legs:
+                        // a direct ping to the endpoint (me → tunnel) and a DNS round-trip through
+                        // the tunnel to Google (tunnel → Google). Every other card gets a direct
+                        // ping to its endpoint only.
                         if (tunnelUp && card.IsActive)
                         {
                             string[] dns = card.Config.DnsServers
                                 .Split([',', ';'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                            TunnelProbeResult endpoint = await _probes.ProbeAsync(card.Config.Host, cts.Token);
                             TunnelProbeResult tunnel = await _probes.ProbeTunnelAsync(dns, cts.Token);
-                            card.SetTunnelResult(tunnel);
+                            card.SetTunnelPair(endpoint, tunnel);
                         }
                         else
                         {
