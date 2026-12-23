@@ -1,4 +1,10 @@
-﻿﻿﻿﻿﻿﻿# NetShield 1.2.6 — AmneziaWG для Windows
+﻿﻿﻿﻿﻿<p align="center">
+  <a href="https://pay.cloudtips.ru/p/6d23943c" title="Поддержать проект на CloudTips">
+    <img src="https://img.shields.io/badge/%E2%9D%A4%EF%B8%8F%20%D0%9F%D0%BE%D0%B4%D0%B4%D0%B5%D1%80%D0%B6%D0%B0%D1%82%D1%8C%20%D0%BF%D1%80%D0%BE%D0%B5%D0%BA%D1%82-CloudTips-FF5E5B?style=for-the-badge" alt="Поддержать проект на CloudTips">
+  </a>
+</p>
+
+# NetShield 1.2.6 — AmneziaWG для Windows
 
 **NetShield** — экспериментальное Windows-приложение для управления VPN-подключением на базе
 **AmneziaWG** и защиты сетевого трафика с помощью правил Windows Defender Firewall.
