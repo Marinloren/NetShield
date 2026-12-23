@@ -15,20 +15,24 @@ public sealed record AmneziaFetchResult(bool Success, IReadOnlyList<GeneratedCon
 public sealed class AmneziaApiService
 {
     public const string ApiUrl = "https://awgconfig.com/api/warp";
+
+    /// <summary>AWG 3.1 WARP-safe profile (padding, randomized timings, keepalive range).</summary>
+    public const string ApiMode = "awg31";
+
     public const int DefaultCount = 3;
 
     private static readonly HttpClient Http = CreateClient();
 
-    /// <summary>Fetches up to three ready AmneziaWG configs (mode AWG 2.0).</summary>
+    /// <summary>Fetches up to three ready AmneziaWG 3.1 configs.</summary>
     public async Task<AmneziaFetchResult> FetchAsync(int count, CancellationToken ct)
     {
         count = Math.Clamp(count, 1, 3);
 
         try
         {
-            using var request = new HttpRequestMessage(HttpMethod.Get, $"{ApiUrl}?mode=awg2&count={count}");
+            using var request = new HttpRequestMessage(HttpMethod.Get, $"{ApiUrl}?mode={ApiMode}&count={count}");
             request.Headers.TryAddWithoutValidation("Accept", "application/json");
-            request.Headers.TryAddWithoutValidation("User-Agent", "NetShield/1.2.5");
+            request.Headers.TryAddWithoutValidation("User-Agent", "NetShield/1.2.6");
 
             using HttpResponseMessage response = await Http.SendAsync(request, ct);
             string json = await response.Content.ReadAsStringAsync(ct);

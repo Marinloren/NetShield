@@ -313,7 +313,7 @@ public partial class MainWindow : Window
 
             SetBusy(true, "Запускаем туннель AmneziaWG…");
             TunnelCommandResult started = await _tunnel.ConnectAsync(path, AmneziaConfigService.TunnelName, CancellationToken.None);
-            bool up = started.Success && await WaitForTunnelAsync(TimeSpan.FromSeconds(15), dnsServers);
+            bool up = started.Success && await WaitForTunnelAsync(TimeSpan.FromSeconds(25), dnsServers);
 
             if (!up)
             {
@@ -321,7 +321,7 @@ public partial class MainWindow : Window
                 await _tunnel.DisconnectAsync(AmneziaConfigService.TunnelName, CancellationToken.None);
                 await Task.Delay(1000, CancellationToken.None);
                 started = await _tunnel.ConnectAsync(path, AmneziaConfigService.TunnelName, CancellationToken.None);
-                up = started.Success && await WaitForTunnelAsync(TimeSpan.FromSeconds(15), dnsServers);
+                up = started.Success && await WaitForTunnelAsync(TimeSpan.FromSeconds(25), dnsServers);
             }
 
             if (!up)
@@ -381,6 +381,8 @@ public partial class MainWindow : Window
 
             AppendLog(apply.Message, LogLevel.Success);
             _currentMode = ShieldMode.Protected;
+            _monitorTicks = 0;
+            _trafficProbeFailures = 0;
             AppendLog(started.Message, LogLevel.Success);
             UpdateDetails();
             UpdateStatusUi();
@@ -431,6 +433,15 @@ public partial class MainWindow : Window
     {
         GeneratedConfig? config = await LoadWarpConfigAsync();
         if (config is null) return null;
+
+        // WARP configs are now requested as AWG 3.1: an older saved AWG 2.0 config is replaced
+        // with a fresh one instead of silently keeping the previous format.
+        if (config.Awg31 is not { IsAwg3: true })
+        {
+            AppendLog("Сохранённый WARP-конфиг не в формате AmneziaWG 3.1 — генерируем новый.", LogLevel.Info);
+            _config = null;
+            return null;
+        }
 
         // Validate and resolve in parallel: both touch the same host, and the shared DNS
         // cache makes the second lookup free.
@@ -974,14 +985,17 @@ public partial class MainWindow : Window
                 string[] dnsServers = (_config?.DnsServers ?? string.Empty)
                     .Split([',', ';'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 
-                bool trafficOk = await ConnectivityService.ProbeTunnelTrafficAsync(dnsServers, CancellationToken.None);
+                // A single lost DNS probe on a loaded WARP node is not a dead tunnel: use a
+                // generous timeout and require three failures in a row (~90 s) before tearing it down.
+                bool trafficOk = await ConnectivityService.ProbeTunnelTrafficAsync(
+                    dnsServers, CancellationToken.None, TimeSpan.FromMilliseconds(2500));
                 if (_busy) return;
 
                 if (trafficOk)
                 {
                     _trafficProbeFailures = 0;
                 }
-                else if (++_trafficProbeFailures >= 2)
+                else if (++_trafficProbeFailures >= 3)
                 {
                     _trafficProbeFailures = 0;
                     await HandleTunnelLostAsync("Туннель AmneziaWG не пропускает трафик (DNS через туннель не отвечает)");
@@ -997,6 +1011,8 @@ public partial class MainWindow : Window
     /// <summary>Handles an unexpected tunnel stop: disconnects the service and applies the correct firewall mode.</summary>
     private async Task HandleTunnelLostAsync(string reason)
     {
+        _monitorTicks = 0;
+        _trafficProbeFailures = 0;
         _tunnelMonitor.Stop();
         SetBusy(true, "Туннель AmneziaWG остановился…");
         try
@@ -1106,6 +1122,8 @@ public partial class MainWindow : Window
             _config = config;
             _activeSourceTitle = _selectedCountry?.Title ?? "WARP";
             _currentMode = ShieldMode.Protected;
+            _monitorTicks = 0;
+            _trafficProbeFailures = 0;
             AppendLog("Существующее подключение AmneziaWG подтверждено: туннель работает, правила файрвола применены.", LogLevel.Success);
 
             UpdateDetails();
@@ -1130,6 +1148,8 @@ public partial class MainWindow : Window
 
     private async Task DisconnectAsync(bool runChecks = true)
     {
+        _monitorTicks = 0;
+        _trafficProbeFailures = 0;
         SetBusy(true, "Отключаемся…");
         try
         {

@@ -15,13 +15,14 @@ public sealed record GeneratedConfig(
     int Mtu = 0,
     string KeySource = "",
     bool IsAmnezia = true,
-    AmneziaObfuscation? Obfuscation = null)
+    AmneziaObfuscation? Obfuscation = null,
+    Awg31Parameters? Awg31 = null)
 {
     public string Endpoint => Host.Contains(':') && !Host.StartsWith('[')
         ? $"[{Host}]:{Port}"
         : $"{Host}:{Port}";
 
-    public string ProtocolLabel => "AmneziaWG";
+    public string ProtocolLabel => Awg31 is { IsAwg3: true } ? "AmneziaWG 3.1" : "AmneziaWG";
 
     public string FileName => $"{Services.AmneziaConfigService.TunnelName}.conf";
 

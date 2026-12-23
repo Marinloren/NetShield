@@ -198,13 +198,15 @@ public sealed class ConnectivityService
     /// Checks whether traffic really flows through the tunnel: tries the config's DNS servers
     /// directly, falling back to the system resolver when no servers are configured.
     /// </summary>
-    public static async Task<bool> ProbeTunnelTrafficAsync(string[] dnsServers, CancellationToken ct)
+    public static async Task<bool> ProbeTunnelTrafficAsync(string[] dnsServers, CancellationToken ct, TimeSpan? timeout = null)
     {
+        TimeSpan probeTimeout = timeout ?? TimeSpan.FromMilliseconds(1500);
+
         if (dnsServers.Length > 0)
         {
             foreach (string server in dnsServers.Take(2))
             {
-                if (await ProbeDnsAsync(server, ResolutionTestHost, TimeSpan.FromMilliseconds(1500), ct))
+                if (await ProbeDnsAsync(server, ResolutionTestHost, probeTimeout, ct))
                     return true;
             }
 

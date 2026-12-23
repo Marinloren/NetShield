@@ -1,7 +1,7 @@
 namespace NetShield.Models;
 
 /// <summary>
-/// AmneziaWG obfuscation parameters (AWG 2.0). Configs come ready-made from the external
+/// AmneziaWG obfuscation parameters (AWG 2.0/3.x). Configs come ready-made from the external
 /// awgconfig.com generator, so these values are parsed from the config text for display and checks.
 /// </summary>
 public sealed record AmneziaObfuscation(
@@ -38,7 +38,7 @@ public sealed record AmneziaObfuscation(
     public string Summary =>
         $"Jc={Jc} Jmin={Jmin} Jmax={Jmax} H={H1},{H2},{H3},{H4}" + (HasCps ? " · CPS I1" : string.Empty);
 
-    /// <summary>Static validation of the obfuscation parameters (AWG 2.0 bounds).</summary>
+    /// <summary>Static validation of the obfuscation parameters (AWG 2.0/3.x bounds).</summary>
     public IReadOnlyList<string> Validate()
     {
         var problems = new List<string>();
@@ -57,5 +57,110 @@ public sealed record AmneziaObfuscation(
         if (headers.Distinct().Count() != headers.Length) problems.Add("H1–H4 должны быть разными");
 
         return problems;
+    }
+}
+
+/// <summary>
+/// AmneziaWG 3.x client parameters: encrypted payload padding, randomized timing ranges and
+/// cookie handling. Configs from awgconfig.com (mode=awg31) always carry these fields.
+/// </summary>
+public sealed record Awg31Parameters(
+    string? ContentPaddingAddition = null,
+    string? RekeyAfterTime = null,
+    string? RekeyTimeout = null,
+    string? RejectAfterTime = null,
+    string? KeepaliveTimeout = null,
+    string? MaxHandshakeAttempts = null,
+    string? PersistentKeepalive = null,
+    string? DisableCookies = null)
+{
+    public static Awg31Parameters FromConfig(
+        IReadOnlyDictionary<string, string> iface,
+        IReadOnlyDictionary<string, string> peer) =>
+        new(
+            Value(iface, "ContentPaddingAddition"),
+            Value(iface, "RekeyAfterTime"),
+            Value(iface, "RekeyTimeout"),
+            Value(iface, "RejectAfterTime"),
+            Value(iface, "KeepaliveTimeout"),
+            Value(iface, "MaxHandshakeAttempts"),
+            Value(peer, "PersistentKeepalive"),
+            Value(iface, "DisableCookies"));
+
+    private static string? Value(IReadOnlyDictionary<string, string> values, string key) =>
+        values.TryGetValue(key, out string? raw) && !string.IsNullOrWhiteSpace(raw) ? raw.Trim() : null;
+
+    /// <summary>True when the config carries AWG 3.x-only parameters (padding or randomized timings).</summary>
+    public bool IsAwg3 =>
+        ContentPaddingAddition is not null ||
+        RekeyAfterTime is not null ||
+        RekeyTimeout is not null ||
+        RejectAfterTime is not null ||
+        KeepaliveTimeout is not null ||
+        MaxHandshakeAttempts is not null;
+
+    public bool HasAny => IsAwg3 || PersistentKeepalive is not null || DisableCookies is not null;
+
+    public string Summary
+    {
+        get
+        {
+            var parts = new List<string>();
+            if (ContentPaddingAddition is not null) parts.Add($"Padding {ContentPaddingAddition}");
+            if (RekeyAfterTime is not null) parts.Add($"Rekey {RekeyAfterTime}");
+            if (RekeyTimeout is not null) parts.Add($"RekeyTimeout {RekeyTimeout}");
+            if (RejectAfterTime is not null) parts.Add($"Reject {RejectAfterTime}");
+            if (KeepaliveTimeout is not null) parts.Add($"KeepaliveTimeout {KeepaliveTimeout}");
+            if (MaxHandshakeAttempts is not null) parts.Add($"HandshakeAttempts {MaxHandshakeAttempts}");
+            if (PersistentKeepalive is not null) parts.Add($"Keepalive {PersistentKeepalive}");
+            if (DisableCookies is not null) parts.Add($"DisableCookies {DisableCookies}");
+            return parts.Count == 0 ? "AWG 3.x параметры не заданы" : string.Join(" · ", parts);
+        }
+    }
+
+    /// <summary>Static validation of AWG 3.x bounds (integer or min-max range values).</summary>
+    public IReadOnlyList<string> Validate()
+    {
+        var problems = new List<string>();
+        ValidateRange(problems, "ContentPaddingAddition", ContentPaddingAddition, 0, 65535, allowOff: true);
+        ValidateRange(problems, "RekeyAfterTime", RekeyAfterTime, 1, 65535);
+        ValidateRange(problems, "RekeyTimeout", RekeyTimeout, 1, 65535);
+        ValidateRange(problems, "RejectAfterTime", RejectAfterTime, 1, 65535);
+        ValidateRange(problems, "KeepaliveTimeout", KeepaliveTimeout, 1, 65535);
+        ValidateRange(problems, "MaxHandshakeAttempts", MaxHandshakeAttempts, 1, 65535);
+        ValidateRange(problems, "PersistentKeepalive", PersistentKeepalive, 0, 65535);
+
+        if (DisableCookies is not null &&
+            !DisableCookies.Equals("on", StringComparison.OrdinalIgnoreCase) &&
+            !DisableCookies.Equals("off", StringComparison.OrdinalIgnoreCase) &&
+            !DisableCookies.Equals("1", StringComparison.OrdinalIgnoreCase) &&
+            !DisableCookies.Equals("0", StringComparison.OrdinalIgnoreCase) &&
+            !DisableCookies.Equals("true", StringComparison.OrdinalIgnoreCase) &&
+            !DisableCookies.Equals("false", StringComparison.OrdinalIgnoreCase))
+            problems.Add($"DisableCookies={DisableCookies}: ожидается on/off");
+
+        return problems;
+    }
+
+    private static void ValidateRange(
+        List<string> problems, string name, string? raw, int min, int max, bool allowOff = false)
+    {
+        if (raw is null) return;
+        if (allowOff && raw.Equals("off", StringComparison.OrdinalIgnoreCase)) return;
+
+        string[] parts = raw.Split('-', 2, StringSplitOptions.TrimEntries);
+        if (parts.Length == 0 || !int.TryParse(parts[0], out int start) || start < min || start > max)
+        {
+            problems.Add($"{name}={raw}: вне диапазона {min}–{max}");
+            return;
+        }
+
+        if (parts.Length == 2)
+        {
+            if (!int.TryParse(parts[1], out int end) || end < min || end > max)
+                problems.Add($"{name}={raw}: вне диапазона {min}–{max}");
+            else if (end < start)
+                problems.Add($"{name}={raw}: конец диапазона меньше начала");
+        }
     }
 }

@@ -104,6 +104,7 @@ public sealed class AmneziaConfigService
             iface.GetValueOrDefault("I1"));
 
         string clientPublicKey = X25519.TryGetPublicKey(privateKey, out string derived) ? derived : string.Empty;
+        Awg31Parameters awg31 = Awg31Parameters.FromConfig(iface, peer);
 
         config = new GeneratedConfig(
             host,
@@ -119,7 +120,8 @@ public sealed class AmneziaConfigService
             mtu,
             "awgconfig.com (WARP)",
             true,
-            obfuscation);
+            obfuscation,
+            awg31);
         return true;
     }
 
@@ -326,6 +328,8 @@ public sealed class AmneziaConfigService
             CheckDnsList(config.DnsServers),
             CheckAmnezia(config.Obfuscation ?? AmneziaObfuscation.Default)
         };
+        if (config.Awg31 is { HasAny: true } awg31)
+            items.Add(CheckAwg31(awg31));
         items.Add(await dnsTask);
         return items;
     }
@@ -505,6 +509,14 @@ public sealed class AmneziaConfigService
         return problems.Count == 0
             ? new CheckItem("Обфускация AmneziaWG", CheckStatus.Ok, obfuscation.Summary)
             : new CheckItem("Обфускация AmneziaWG", CheckStatus.Warning, string.Join("; ", problems));
+    }
+
+    private static CheckItem CheckAwg31(Awg31Parameters awg31)
+    {
+        IReadOnlyList<string> problems = awg31.Validate();
+        return problems.Count == 0
+            ? new CheckItem("Параметры AWG 3.1", CheckStatus.Ok, awg31.Summary)
+            : new CheckItem("Параметры AWG 3.1", CheckStatus.Warning, string.Join("; ", problems));
     }
 
     private static async Task<CheckItem> CheckEndpointDnsAsync(GeneratedConfig config, CancellationToken ct)

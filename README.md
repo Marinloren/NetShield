@@ -1,4 +1,4 @@
-﻿﻿﻿﻿﻿﻿# NetShield 1.2.5 — AmneziaWG для Windows
+﻿﻿﻿﻿﻿﻿# NetShield 1.2.6 — AmneziaWG для Windows
 
 **NetShield** — экспериментальное Windows-приложение для управления VPN-подключением на базе
 **AmneziaWG** и защиты сетевого трафика с помощью правил Windows Defender Firewall.
@@ -42,8 +42,8 @@
 
 NetShield поддерживает два источника конфигураций:
 
-- **Автоматический режим WARP** — получение готовых конфигураций через API стороннего сервиса
-  [awgconfig.com](https://awgconfig.com/).
+- **Автоматический режим WARP** — получение готовых конфигураций AmneziaWG 3.1 (`mode=awg31`)
+  через API стороннего сервиса [awgconfig.com](https://awgconfig.com/).
 - **Выбор страны** — собственные `.conf` файлы AmneziaWG из локальной папки `countries`
   (переключатель «Страна выхода», кнопка «Открыть папку» и окно «Создать конфиг» для вставки
   конфига прямо в приложении).
@@ -53,7 +53,7 @@ NetShield поддерживает два источника конфигура�
 - Разбор конфигураций AmneziaWG.
 - Проверка обязательных параметров.
 - Проверка Endpoint и сетевого порта.
-- Чтение параметров обфускации AmneziaWG.
+- Чтение параметров обфускации AmneziaWG и параметров AWG 3.1 (padding, тайминги, диапазон keepalive).
 - Сохранение конфигураций на компьютере.
 
 ### 3. Kill Switch и Windows Firewall
@@ -137,7 +137,7 @@ NetShield содержит механизм управления политик�
 ## Установка
 
 1. Скачайте архив последнего релиза со страницы
-   [Releases](https://github.com/Marinloren/NetShield/releases) (`NetShield-1.2.5-win-x64.zip`).
+   [Releases](https://github.com/Marinloren/NetShield/releases) (`NetShield-1.2.6-win-x64.zip`).
 2. Распакуйте в любую папку (например, `C:\NetShield`) и запустите `NetShield.exe`.
 3. При первом запуске подтвердите запрос прав администратора.
 
